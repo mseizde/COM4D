@@ -422,6 +422,7 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         object_memory_num_heads: Optional[int] = None,
         enable_object_pose_prediction: bool = False,
         object_pose_hidden_dim: Optional[int] = None,
+        object_pose_predict_scale: bool = False,
     ):
         super().__init__()
 
@@ -478,8 +479,11 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             memory_heads = object_memory_num_heads or num_attention_heads
             self.object_memory = CanonicalObjectMemory(width, memory_heads)
         self.enable_object_pose_prediction = bool(enable_object_pose_prediction)
+        self.object_pose_predict_scale = bool(object_pose_predict_scale)
         if self.enable_object_pose_prediction:
-            self.object_pose_head = ObjectPosePredictionHead(width, object_pose_hidden_dim)
+            self.object_pose_head = ObjectPosePredictionHead(
+                width, object_pose_hidden_dim, predict_scale=self.object_pose_predict_scale
+            )
 
         time_embed_dim, timestep_input_dim = self._set_time_proj(
             "positional",
@@ -1207,6 +1211,8 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         hidden_states: Optional[torch.Tensor],
         timestep: Union[int, float, torch.LongTensor],
         encoder_hidden_states: Optional[torch.Tensor] = None,
+        encoder_hidden_states_temporal: Optional[torch.Tensor] = None,
+        encoder_hidden_states_spatial: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         attention_kwargs: Optional[Dict[str, Any]] = None,
         camera_params: Optional[torch.Tensor] = None,
@@ -1221,6 +1227,8 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         update_object_memory: bool = False,
         force_add_static_embedding: bool = False,
         force_add_dynamic_embedding: bool = False,
+        return_representation_features: bool = False,
+        representation_feature_block_ids: Optional[List[int]] = None,
         return_dict: bool = True,
     ):
         """
@@ -1438,6 +1446,8 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             global_attn_block_ids=list(self.global_attn_block_ids),
         )
         skips = []
+        representation_feature_ids = set(int(layer) for layer in (representation_feature_block_ids or []))
+        representation_features: Optional[Dict[int, torch.Tensor]] = {} if return_representation_features else None
         for layer, block in enumerate(self.blocks):
             if layer == 0 or layer in self.global_attn_block_ids:
                 trace_sequence_parallel_event(
@@ -1509,6 +1519,11 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
                     has_attention_kwargs=input_attention_kwargs is not None,
                 )
                 emulation_phase = self._mixing_phase_for_layer(layer, mixing_mode)
+                if self.enable_global_cross_attn:
+                    if emulation_phase == "spatial" and encoder_hidden_states_spatial is not None:
+                        input_encoder_hidden_states = encoder_hidden_states_spatial
+                    elif emulation_phase == "temporal" and encoder_hidden_states_temporal is not None:
+                        input_encoder_hidden_states = encoder_hidden_states_temporal
 
                 if emulation_phase is None:
                     hidden_states = block(
@@ -1623,6 +1638,9 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
                 )
 
 
+            if representation_features is not None and layer in representation_feature_ids:
+                representation_features[int(layer)] = hidden_states[:, 1:].mean(dim=1)
+
             if layer < self.config.num_layers // 2:
                 skips.append(hidden_states)
 
@@ -1645,7 +1663,10 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             return (hidden_states,)
 
         return Transformer1DModelOutput(
-            sample=hidden_states, object_memory=active_object_memory, object_pose=object_pose
+            sample=hidden_states,
+            object_memory=active_object_memory,
+            object_pose=object_pose,
+            representation_features=representation_features,
         )
     
     def forward_1(

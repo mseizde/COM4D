@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Dict
 
 import torch
 
@@ -11,3 +11,4 @@ class Transformer1DModelOutput:
     sample: torch.FloatTensor
     object_memory: Optional[ObjectMemoryState] = None
     object_pose: Optional[ObjectPose] = None
+    representation_features: Optional[Dict[int, torch.FloatTensor]] = None

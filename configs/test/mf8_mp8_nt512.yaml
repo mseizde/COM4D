@@ -31,6 +31,9 @@ model:
     object_memory_num_heads: 16
     enable_object_pose_prediction: true
     object_pose_hidden_dim: null
+    # Optional SceneGen-style scale head. Disabled by default for checkpoint compatibility;
+    # enable together with train.object_pose.scale_weight when scale labels exist.
+    object_pose_predict_scale: false
     global_attn_block_ids: []
     global_attn_block_id_range: null # The average should be 10 for unet-skipping
 
@@ -79,6 +82,28 @@ dataset_4d:
   rotating_ratio: 0.2
   rotating_degree: 10
   temporal_stride_choices: [1, 2, 3, 4]
+  object_pose_convention:
+    # Optional pose-label normalization before training. Disabled preserves
+    # existing manifest semantics exactly. When enabled, dataset pose labels are
+    # converted into COM4D's training convention: right-handed meters, +Z up,
+    # fixed scene/world origin, object local origin at COM for physics data,
+    # XYZW object-to-world quaternion, and uniform canonical-to-world scale.
+    enabled: false
+    meters_per_unit: 1.0
+    quaternion_order: xyzw        # xyzw | wxyz
+    quaternion_direction: object_to_world  # object_to_world | world_to_object
+    scale_multiplier: 1.0
+    source_to_training:
+      rotation:
+        - [1.0, 0.0, 0.0]
+        - [0.0, 1.0, 0.0]
+        - [0.0, 0.0, 1.0]
+      translation: [0.0, 0.0, 0.0]
+    # Leave null to use inverse(source_to_training.rotation), which is the
+    # usual whole-coordinate-system conversion. Override only when object local
+    # asset axes need a different mapping.
+    source_object_from_training_object:
+      rotation: null
 
 dataset_physics:
   surface_num_points: 32768
@@ -100,6 +125,28 @@ dataset_physics:
   rotating_ratio: 0
   rotating_degree: 10
   temporal_stride_choices: [1, 2, 3, 4]
+  object_pose_convention:
+    # Optional pose-label normalization before training. Disabled preserves
+    # existing manifest semantics exactly. When enabled, dataset pose labels are
+    # converted into COM4D's training convention: right-handed meters, +Z up,
+    # fixed scene/world origin, object local origin at COM for physics data,
+    # XYZW object-to-world quaternion, and uniform canonical-to-world scale.
+    enabled: false
+    meters_per_unit: 1.0
+    quaternion_order: xyzw        # xyzw | wxyz
+    quaternion_direction: object_to_world  # object_to_world | world_to_object
+    scale_multiplier: 1.0
+    source_to_training:
+      rotation:
+        - [1.0, 0.0, 0.0]
+        - [0.0, 1.0, 0.0]
+        - [0.0, 0.0, 1.0]
+      translation: [0.0, 0.0, 0.0]
+    # Leave null to use inverse(source_to_training.rotation), which is the
+    # usual whole-coordinate-system conversion. Override only when object local
+    # asset axes need a different mapping.
+    source_object_from_training_object:
+      rotation: null
 
 dataset_objaverse:
   surface_num_points: 204800 # 32768
@@ -207,6 +254,17 @@ train:
   prob_4d: 0.5
   consistency_loss_weight: 0
   df_enabled: false
+  representation_alignment:
+    enabled: false
+    modes: ["physics"]
+    block_ids: [9, 15]
+    direct_weight: 0.0
+    relational_weight: 0.0
+    projector_hidden_dim: 1024
+    sigma_power: 1.0
+    max_sigma: null
+    fallback_consecutive: false
+    skip_first_spatial_parts: 0
   temporal_geometry_auxiliary:
     enabled: true
     modes: ["physics"]
@@ -216,6 +274,15 @@ train:
     surface_weight: 0.0 # 0.001
     scale_weight: 0.0
     accel_weight: 0.0
+    # Soft, transform-invariant shape-statistics consistency on decoded SDF responses.
+    shape_stats_weight: 0.0
+    shape_stats_radius_weight: 1.0
+    shape_stats_covariance_weight: 1.0
+    shape_stats_knn_weight: 1.0
+    shape_stats_num_points: 32
+    shape_stats_sdf_temperature: 0.05
+    shape_stats_knn_k: 8
+    shape_stats_min_weight_mass: 0.0001
     num_surface_points: 16
     fallback_consecutive: false
   df_context_mode: bernoulli_p   # or: bernoulli_p
@@ -233,21 +300,34 @@ train:
   object_memory:
     modes: [physics]
     min_visibility: 0.2
-    use_relative_pose: false  # Stage A isolates canonical-memory reads.
+    # Stage B: set true to condition canonical object-memory reads/writes on
+    # reference-local [translation, quaternion, scale]. Scale defaults to 1 if
+    # object_scale is absent from the dataset batch.
+    use_relative_pose: false
     update_memory: false  # Stage A: read-only; enable after the baseline is stable.
+    # Stage C: when update_memory is true, restrict writes to reliable observations.
+    # Defaults preserve the Stage B behavior except for the visibility threshold,
+    # which matches canonical selection.
+    update_min_visibility: 0.2
+    update_min_confidence: 0.0
+    update_non_border_only: false
+    update_context_only: false
   object_pose:
     # Blender-world supervision; relative-pose conditioning is used inside memory.
     translation_weight: 0.1
     rotation_weight: 0.1
+    scale_weight: 0.0
     smoothness_weight: 0.01
+    huber_beta: 0.05
+    scene_scale_min: 0.001
   training_objective: "-v"
   log_freq: 1
   early_eval_freq: 500
   early_eval: 1000
   eval_freq: 1000
   save_freq: 500
-  eval_freq_epoch: 15
-  save_freq_epoch: 15
+  eval_freq_epoch: 0
+  save_freq_epoch: 0
   ema_kwargs:
     decay: 0.9999
     use_ema_warmup: true

@@ -120,6 +120,37 @@ class LayoutPoseAuxiliaryHead(nn.Module):
         return self.net(pooled)
 
 
+
+class RepresentationAlignmentProjector(nn.Module):
+    def __init__(
+        self,
+        block_ids: list[int],
+        hidden_dim: int,
+        target_dim: int,
+        projector_hidden_dim: int = 1024,
+    ):
+        super().__init__()
+        self.block_ids = [int(block_id) for block_id in block_ids]
+        self.projectors = nn.ModuleDict({
+            str(block_id): nn.Sequential(
+                nn.LayerNorm(hidden_dim),
+                nn.Linear(hidden_dim, projector_hidden_dim),
+                nn.SiLU(),
+                nn.Linear(projector_hidden_dim, target_dim),
+            )
+            for block_id in self.block_ids
+        })
+
+    def forward(self, features: dict[int, torch.Tensor]) -> dict[int, torch.Tensor]:
+        projected: dict[int, torch.Tensor] = {}
+        for block_id in self.block_ids:
+            feature = features.get(block_id)
+            if feature is None:
+                continue
+            projected[block_id] = self.projectors[str(block_id)](feature.float())
+        return projected
+
+
 class RoomLayoutAuxiliaryHead(nn.Module):
     def __init__(self, in_channels: int, hidden_dim: int = 256, out_dim: int = 12):
         super().__init__()
@@ -528,6 +559,201 @@ def _sample_bbox_aligned_surface_queries(
     return dst_center[:, None, :] + local * dst_extent[:, None, :]
 
 
+
+def _sample_shape_stat_surface_points(
+    part_surfaces: torch.Tensor,
+    num_points: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    total_points = part_surfaces.shape[1]
+    count = min(max(int(num_points), 2), total_points)
+    indices = torch.randint(0, total_points, (part_surfaces.shape[0], count), device=part_surfaces.device)
+    query_points = torch.gather(part_surfaces[..., :3].float(), 1, indices[..., None].expand(-1, -1, 3)).detach()
+    center = query_points.mean(dim=1, keepdim=True)
+    local = query_points - center
+    rms_radius = local.pow(2).sum(dim=-1).mean(dim=1, keepdim=True).sqrt().clamp_min(1e-6)
+    stat_points = local / rms_radius[:, None, :]
+    return query_points, stat_points
+
+
+def _weighted_shape_statistics(
+    points: torch.Tensor,
+    field_values: torch.Tensor,
+    sdf_temperature: float,
+    knn_k: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    values = field_values.reshape(field_values.shape[0], -1).float()
+    temperature = max(float(sdf_temperature), 1e-6)
+    weights = torch.exp(-values.abs() / temperature)
+    mass = weights.sum(dim=1).clamp_min(1e-6)
+    normalized = weights / mass[:, None]
+
+    mean = (normalized[..., None] * points).sum(dim=1)
+    centered = points - mean[:, None, :]
+    radius = (normalized * centered.pow(2).sum(dim=-1)).sum(dim=1).sqrt()
+    cov = torch.einsum("bn,bni,bnj->bij", normalized, centered, centered)
+    cov_eigs = torch.linalg.eigvalsh(cov.float()).clamp_min(0.0)
+
+    if points.shape[1] <= 1 or knn_k <= 0:
+        knn_stats = torch.zeros((points.shape[0], 2), device=points.device, dtype=points.dtype)
+    else:
+        k = min(int(knn_k), points.shape[1] - 1)
+        distances = torch.cdist(points.float(), points.float())
+        distances = distances.masked_fill(
+            torch.eye(points.shape[1], device=points.device, dtype=torch.bool)[None],
+            float("inf"),
+        )
+        knn_mean = distances.topk(k=k, dim=-1, largest=False).values.mean(dim=-1)
+        weighted_knn_mean = (normalized * knn_mean).sum(dim=1)
+        weighted_knn_var = (normalized * (knn_mean - weighted_knn_mean[:, None]).pow(2)).sum(dim=1)
+        knn_stats = torch.stack((weighted_knn_mean, weighted_knn_var.sqrt()), dim=-1)
+
+    return radius[:, None], cov_eigs, knn_stats, mass
+
+
+def _compute_shape_stats_consistency_loss(
+    vae: TripoSGVAEModel,
+    clean_latents: torch.Tensor,
+    part_surfaces: torch.Tensor,
+    src_idx: torch.Tensor,
+    dst_idx: torch.Tensor,
+    *,
+    num_points: int,
+    decoder_num_chunks: int,
+    decoder_dtype: torch.dtype,
+    sdf_temperature: float,
+    knn_k: int,
+    min_weight_mass: float,
+    radius_weight: float,
+    covariance_weight: float,
+    knn_weight: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    zero = clean_latents.sum() * 0.0
+    terms = {
+        "shape_radius": zero.detach(),
+        "shape_cov": zero.detach(),
+        "shape_knn": zero.detach(),
+        "shape_mass": zero.detach(),
+    }
+    if radius_weight <= 0.0 and covariance_weight <= 0.0 and knn_weight <= 0.0:
+        return zero, terms
+
+    src_query_points, src_stat_points = _sample_shape_stat_surface_points(part_surfaces[src_idx], num_points)
+    dst_query_points, dst_stat_points = _sample_shape_stat_surface_points(part_surfaces[dst_idx], num_points)
+    src_field = vae.decode(
+        clean_latents[src_idx].to(dtype=decoder_dtype),
+        sampled_points=src_query_points.to(dtype=decoder_dtype),
+        num_chunks=int(decoder_num_chunks),
+    ).sample.float()
+    dst_field = vae.decode(
+        clean_latents[dst_idx].to(dtype=decoder_dtype),
+        sampled_points=dst_query_points.to(dtype=decoder_dtype),
+        num_chunks=int(decoder_num_chunks),
+    ).sample.float()
+
+    src_radius, src_cov, src_knn, src_mass = _weighted_shape_statistics(
+        src_stat_points, src_field, sdf_temperature=sdf_temperature, knn_k=knn_k
+    )
+    dst_radius, dst_cov, dst_knn, dst_mass = _weighted_shape_statistics(
+        dst_stat_points, dst_field, sdf_temperature=sdf_temperature, knn_k=knn_k
+    )
+    valid = (src_mass >= float(min_weight_mass)) & (dst_mass >= float(min_weight_mass))
+    if not valid.any():
+        return zero, terms
+
+    radius_loss = tF.smooth_l1_loss(src_radius[valid], dst_radius[valid])
+    cov_loss = tF.smooth_l1_loss(src_cov[valid], dst_cov[valid])
+    knn_loss = tF.smooth_l1_loss(src_knn[valid], dst_knn[valid])
+    total = (
+        float(radius_weight) * radius_loss
+        + float(covariance_weight) * cov_loss
+        + float(knn_weight) * knn_loss
+    )
+    terms["shape_radius"] = radius_loss.detach()
+    terms["shape_cov"] = cov_loss.detach()
+    terms["shape_knn"] = knn_loss.detach()
+    terms["shape_mass"] = torch.stack((src_mass[valid].mean(), dst_mass[valid].mean())).mean().detach()
+    return total, terms
+
+
+
+def _compute_representation_alignment_loss(
+    projected_features: dict[int, torch.Tensor],
+    target_latents: torch.Tensor,
+    num_parts: torch.Tensor,
+    num_frames: torch.Tensor | None,
+    num_spatial_parts: torch.Tensor | None,
+    sigmas: torch.Tensor,
+    *,
+    direct_weight: float,
+    relational_weight: float,
+    sigma_power: float,
+    max_sigma: Optional[float],
+    fallback_consecutive: bool,
+    skip_first_spatial_parts: int = 0,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    if projected_features:
+        ref = next(iter(projected_features.values()))
+        zero = ref.sum() * 0.0
+    else:
+        zero = target_latents.sum() * 0.0
+    terms = {
+        "direct": zero.detach(),
+        "relational": zero.detach(),
+        "weight": zero.detach(),
+        "pairs": torch.tensor(0, device=target_latents.device, dtype=torch.long),
+        "blocks": torch.tensor(len(projected_features), device=target_latents.device, dtype=torch.long),
+    }
+    if not projected_features or (direct_weight <= 0.0 and relational_weight <= 0.0):
+        return zero, terms
+
+    target = tF.normalize(target_latents.detach().float().mean(dim=1), dim=-1, eps=1e-6)
+    sigma_flat = sigmas.reshape(sigmas.shape[0], -1).float().mean(dim=1)
+    sample_weight = (1.0 / (1.0 + sigma_flat.pow(2))).pow(float(sigma_power))
+    if max_sigma is not None and float(max_sigma) > 0.0:
+        sample_weight = sample_weight * (sigma_flat <= float(max_sigma)).to(sample_weight.dtype)
+    terms["weight"] = sample_weight.mean().detach()
+
+    pairs, _, _ = _temporal_grid_pairs(
+        num_parts,
+        num_frames,
+        num_spatial_parts,
+        fallback_consecutive=fallback_consecutive,
+        skip_first_spatial_parts=skip_first_spatial_parts,
+    )
+    terms["pairs"] = torch.tensor(len(pairs), device=target_latents.device, dtype=torch.long)
+    pair_idx = None
+    if pairs:
+        pair_idx = torch.tensor(pairs, device=target_latents.device, dtype=torch.long)
+
+    direct_losses = []
+    relational_losses = []
+    for feature in projected_features.values():
+        pred = tF.normalize(feature.float(), dim=-1, eps=1e-6)
+        if pred.shape != target.shape:
+            raise ValueError(
+                f"representation alignment projected feature shape {tuple(pred.shape)} "
+                f"does not match target shape {tuple(target.shape)}"
+            )
+        if direct_weight > 0.0:
+            per_item = 1.0 - (pred * target).sum(dim=-1)
+            denom = sample_weight.sum().clamp_min(1e-6)
+            direct_losses.append((per_item * sample_weight).sum() / denom)
+        if relational_weight > 0.0 and pair_idx is not None:
+            src_idx, dst_idx = pair_idx[:, 0], pair_idx[:, 1]
+            pred_sim = (pred[src_idx] * pred[dst_idx]).sum(dim=-1)
+            target_sim = (target[src_idx] * target[dst_idx]).sum(dim=-1)
+            pair_weight = 0.5 * (sample_weight[src_idx] + sample_weight[dst_idx])
+            denom = pair_weight.sum().clamp_min(1e-6)
+            relational_losses.append(((pred_sim - target_sim).pow(2) * pair_weight).sum() / denom)
+
+    direct_loss = torch.stack(direct_losses).mean() if direct_losses else zero
+    relational_loss = torch.stack(relational_losses).mean() if relational_losses else zero
+    total = float(direct_weight) * direct_loss + float(relational_weight) * relational_loss
+    terms["direct"] = direct_loss.detach()
+    terms["relational"] = relational_loss.detach()
+    return total, terms
+
+
 def _compute_temporal_geometry_auxiliary_loss(
     vae: TripoSGVAEModel,
     clean_latents: torch.Tensor,
@@ -541,11 +767,19 @@ def _compute_temporal_geometry_auxiliary_loss(
     surface_weight: float,
     scale_weight: float,
     accel_weight: float,
+    shape_stats_weight: float,
     num_surface_points: int,
+    shape_stats_num_points: int,
     decoder_num_chunks: int,
     decoder_dtype: torch.dtype,
     fallback_consecutive: bool,
     skip_first_spatial_parts: int = 0,
+    shape_stats_sdf_temperature: float = 0.05,
+    shape_stats_knn_k: int = 8,
+    shape_stats_min_weight_mass: float = 1e-4,
+    shape_stats_radius_weight: float = 1.0,
+    shape_stats_covariance_weight: float = 1.0,
+    shape_stats_knn_weight: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     zero = clean_latents.sum() * 0.0
     terms = {
@@ -553,10 +787,21 @@ def _compute_temporal_geometry_auxiliary_loss(
         "surface": zero.detach(),
         "scale": zero.detach(),
         "accel": zero.detach(),
+        "shape_stats": zero.detach(),
+        "shape_radius": zero.detach(),
+        "shape_cov": zero.detach(),
+        "shape_knn": zero.detach(),
+        "shape_mass": zero.detach(),
         "pairs": torch.tensor(0, device=clean_latents.device, dtype=torch.long),
         "objects": torch.tensor(0, device=clean_latents.device, dtype=torch.long),
     }
-    if latent_weight <= 0.0 and surface_weight <= 0.0 and scale_weight <= 0.0 and accel_weight <= 0.0:
+    if (
+        latent_weight <= 0.0
+        and surface_weight <= 0.0
+        and scale_weight <= 0.0
+        and accel_weight <= 0.0
+        and shape_stats_weight <= 0.0
+    ):
         return zero, terms
 
     pairs, triples, valid_objects = _temporal_grid_pairs(
@@ -604,6 +849,27 @@ def _compute_temporal_geometry_auxiliary_loss(
         )
         terms["surface"] = surface_loss.detach()
         total = total + float(surface_weight) * surface_loss
+
+    if shape_stats_weight > 0.0:
+        shape_stats_loss, shape_stats_terms = _compute_shape_stats_consistency_loss(
+            vae=vae,
+            clean_latents=clean_latents,
+            part_surfaces=part_surfaces,
+            src_idx=src_idx,
+            dst_idx=dst_idx,
+            num_points=shape_stats_num_points,
+            decoder_num_chunks=decoder_num_chunks,
+            decoder_dtype=decoder_dtype,
+            sdf_temperature=shape_stats_sdf_temperature,
+            knn_k=shape_stats_knn_k,
+            min_weight_mass=shape_stats_min_weight_mass,
+            radius_weight=shape_stats_radius_weight,
+            covariance_weight=shape_stats_covariance_weight,
+            knn_weight=shape_stats_knn_weight,
+        )
+        terms.update(shape_stats_terms)
+        terms["shape_stats"] = shape_stats_loss.detach()
+        total = total + float(shape_stats_weight) * shape_stats_loss
 
     if scale_weight > 0.0 and layout_pose_pred is not None:
         scale_loss = (layout_pose_pred[src_idx, 3:].float() - layout_pose_pred[dst_idx, 3:].float()).pow(2).mean()
@@ -1126,10 +1392,9 @@ def main():
 
     parser.add_argument(
         "--val_guidance_scales",
-        type=list,
-        nargs="+",
-        default=[7.0],
-        help="CFG scale used for validation"
+        type=str,
+        default="7.0",
+        help="Comma-separated CFG scale(s) used for validation, e.g. 7.0 or 3.0,5.0,7.0"
     )
     parser.add_argument(
         "--val_only_rank0",
@@ -1204,7 +1469,14 @@ def main():
         "max_gb": args.dataset_cache_max_gb,
     }
 
-    args.val_guidance_scales = [float(x[0]) if isinstance(x, list) else float(x) for x in args.val_guidance_scales]
+    if isinstance(args.val_guidance_scales, str):
+        args.val_guidance_scales = [
+            float(x.strip())
+            for x in args.val_guidance_scales.split(",")
+            if x.strip()
+        ]
+    else:
+        args.val_guidance_scales = [float(x) for x in args.val_guidance_scales]
     if args.max_val_steps > 0: 
         # If enable validation, the max_val_steps must be a multiple of nrow
         # Always keep validation batchsize 1
@@ -1353,6 +1625,26 @@ def main():
 
         physics_dataset_spatiotemporal_grid = _config_list(configs["train"].get("physics_dataset_spatiotemporal_grid", None))
 
+        def _per_source_optional_ints(key, default):
+            values = _config_list(configs["train"].get(key, None))
+            if values:
+                values = [_optional_int(value) for value in values]
+                if len(values) != len(physics_dataset_jsons):
+                    raise ValueError(
+                        f"train.{key} must have the same length as train.physics_dataset_jsons."
+                    )
+                return values
+            return [default] * len(physics_dataset_jsons)
+
+        physics_dataset_min_num_frames = _per_source_optional_ints(
+            "physics_dataset_min_num_frames",
+            cfgs_physics["dataset"].get("min_num_frames", None),
+        )
+        physics_dataset_max_num_frames = _per_source_optional_ints(
+            "physics_dataset_max_num_frames",
+            cfgs_physics["dataset"].get("max_num_frames", None),
+        )
+
         def _per_source_string_lists(key, default):
             configured = configs["train"].get(key, None)
             if configured is None:
@@ -1380,6 +1672,62 @@ def main():
             "physics_dataset_exclude_object_names",
             cfgs_physics["dataset"].get("exclude_object_names", []),
         )
+        def _per_source_optional_bools(key, default):
+            values = _config_list(configs["train"].get(key, None))
+            if values:
+                values = [_bool_value(value) if value is not None else None for value in values]
+                if len(values) != len(physics_dataset_jsons):
+                    raise ValueError(
+                        f"train.{key} must have the same length as train.physics_dataset_jsons."
+                    )
+                return values
+            return [default] * len(physics_dataset_jsons)
+
+        def _per_source_optional_strings(key, default):
+            values = _config_list(configs["train"].get(key, None))
+            if values:
+                values = [None if value is None else str(value) for value in values]
+                if len(values) != len(physics_dataset_jsons):
+                    raise ValueError(
+                        f"train.{key} must have the same length as train.physics_dataset_jsons."
+                    )
+                return values
+            return [default] * len(physics_dataset_jsons)
+
+        physics_dataset_use_object_mask_conditioning = _per_source_optional_bools(
+            "physics_dataset_use_object_mask_conditioning",
+            cfgs_physics["dataset"].get("use_object_mask_conditioning", False),
+        )
+        physics_dataset_return_full_frame_conditioning = _per_source_optional_bools(
+            "physics_dataset_return_full_frame_conditioning",
+            cfgs_physics["dataset"].get("return_full_frame_conditioning", False),
+        )
+        physics_dataset_object_mask_conditioning_source = _per_source_optional_strings(
+            "physics_dataset_object_mask_conditioning_source",
+            cfgs_physics["dataset"].get("object_mask_conditioning_source", "visible"),
+        )
+        physics_dataset_object_mask_conditioning_static_mode = _per_source_optional_strings(
+            "physics_dataset_object_mask_conditioning_static_mode",
+            cfgs_physics["dataset"].get("object_mask_conditioning_static_mode", "mask"),
+        )
+        physics_dataset_static_object_velocity_epsilon = _config_list(
+            configs["train"].get("physics_dataset_static_object_velocity_epsilon", None)
+        )
+        if physics_dataset_static_object_velocity_epsilon:
+            physics_dataset_static_object_velocity_epsilon = [
+                None if value is None else float(value)
+                for value in physics_dataset_static_object_velocity_epsilon
+            ]
+            if len(physics_dataset_static_object_velocity_epsilon) != len(physics_dataset_jsons):
+                raise ValueError(
+                    "train.physics_dataset_static_object_velocity_epsilon must have the same length as "
+                    "train.physics_dataset_jsons."
+                )
+        else:
+            physics_dataset_static_object_velocity_epsilon = [
+                cfgs_physics["dataset"].get("static_object_velocity_epsilon", None)
+            ] * len(physics_dataset_jsons)
+
         physics_dataset_surface_num_points = _config_list(
             configs["train"].get("physics_dataset_surface_num_points", None)
         )
@@ -1430,6 +1778,13 @@ def main():
             source_spatiotemporal_grid,
             source_include_name_prefixes,
             source_exclude_names,
+            source_min_num_frames,
+            source_max_num_frames,
+            source_use_object_mask_conditioning,
+            source_return_full_frame_conditioning,
+            source_object_mask_conditioning_source,
+            source_object_mask_conditioning_static_mode,
+            source_static_object_velocity_epsilon,
         ) in enumerate(
             zip(
                 physics_dataset_jsons,
@@ -1439,6 +1794,13 @@ def main():
                 physics_dataset_spatiotemporal_grid,
                 physics_dataset_include_name_prefixes,
                 physics_dataset_exclude_names,
+                physics_dataset_min_num_frames,
+                physics_dataset_max_num_frames,
+                physics_dataset_use_object_mask_conditioning,
+                physics_dataset_return_full_frame_conditioning,
+                physics_dataset_object_mask_conditioning_source,
+                physics_dataset_object_mask_conditioning_static_mode,
+                physics_dataset_static_object_velocity_epsilon,
             )
         ):
             physics_dataset_path = Path(str(physics_dataset_json)).expanduser()
@@ -1453,6 +1815,18 @@ def main():
             source_cfgs_physics['dataset']['spatiotemporal_grid'] = bool(source_spatiotemporal_grid)
             source_cfgs_physics['dataset']['include_object_name_prefixes'] = source_include_name_prefixes
             source_cfgs_physics['dataset']['exclude_object_names'] = source_exclude_names
+            source_cfgs_physics['dataset']['use_object_mask_conditioning'] = bool(source_use_object_mask_conditioning)
+            source_cfgs_physics['dataset']['return_full_frame_conditioning'] = bool(source_return_full_frame_conditioning)
+            if source_object_mask_conditioning_source is not None:
+                source_cfgs_physics['dataset']['object_mask_conditioning_source'] = source_object_mask_conditioning_source
+            if source_object_mask_conditioning_static_mode is not None:
+                source_cfgs_physics['dataset']['object_mask_conditioning_static_mode'] = source_object_mask_conditioning_static_mode
+            if source_static_object_velocity_epsilon is not None:
+                source_cfgs_physics['dataset']['static_object_velocity_epsilon'] = float(source_static_object_velocity_epsilon)
+            if source_min_num_frames is not None:
+                source_cfgs_physics['dataset']['min_num_frames'] = int(source_min_num_frames)
+            if source_max_num_frames is not None:
+                source_cfgs_physics['dataset']['max_num_frames'] = int(source_max_num_frames)
             if source_spatiotemporal_grid:
                 if source_num_spatial_parts is not None:
                     source_cfgs_physics['dataset']['num_spatial_parts'] = int(source_num_spatial_parts)
@@ -1469,6 +1843,13 @@ def main():
                     "num_spatial_parts": source_num_spatial_parts,
                     "configs": source_cfgs_physics,
                     "surface_num_points": int(source_surface_num_points),
+                    "min_num_frames": source_min_num_frames,
+                    "max_num_frames": source_max_num_frames,
+                    "use_object_mask_conditioning": bool(source_use_object_mask_conditioning),
+                    "return_full_frame_conditioning": bool(source_return_full_frame_conditioning),
+                    "object_mask_conditioning_source": source_object_mask_conditioning_source,
+                    "object_mask_conditioning_static_mode": source_object_mask_conditioning_static_mode,
+                    "static_object_velocity_epsilon": source_static_object_velocity_epsilon,
                 }
             )
 
@@ -1646,7 +2027,8 @@ def main():
             source_summary = [
                 (
                     f"{Path(spec['path']).name}:{spec['prob']:.3f}:len={len(dataset)}:"
-                    f"grid={spec['spatiotemporal_grid']}:spatial={spec['num_spatial_parts']}"
+                    f"grid={spec['spatiotemporal_grid']}:spatial={spec['num_spatial_parts']}:"
+                    f"frames={spec['min_num_frames']}-{spec['max_num_frames']}"
                 )
                 for spec, dataset in zip(physics_dataset_specs, train_datasets_physics)
             ]
@@ -1787,6 +2169,7 @@ def main():
     object_memory_num_heads = configs["model"]["transformer"].get("object_memory_num_heads", None)
     enable_object_pose_prediction = bool(configs["model"]["transformer"].get("enable_object_pose_prediction", False))
     object_pose_hidden_dim = configs["model"]["transformer"].get("object_pose_hidden_dim", None)
+    object_pose_predict_scale = bool(configs["model"]["transformer"].get("object_pose_predict_scale", False))
     object_memory_model_kwargs = {
         "enable_training_inference_state_emulation": bool(
             configs["model"]["transformer"].get(
@@ -1801,6 +2184,7 @@ def main():
         "object_memory_num_heads": object_memory_num_heads,
         "enable_object_pose_prediction": enable_object_pose_prediction,
         "object_pose_hidden_dim": object_pose_hidden_dim,
+        "object_pose_predict_scale": object_pose_predict_scale,
     }
     flash_attention_cfg = configs["model"]["transformer"].get("flash_attention", {}) or {}
     transformer_sdpa_backend = str(flash_attention_cfg.get("backend", "auto")).lower()
@@ -2172,7 +2556,27 @@ def main():
     temporal_geometry_aux_surface_weight = float(temporal_geometry_aux_cfg.get("surface_weight", 0.0))
     temporal_geometry_aux_scale_weight = float(temporal_geometry_aux_cfg.get("scale_weight", 0.0))
     temporal_geometry_aux_accel_weight = float(temporal_geometry_aux_cfg.get("accel_weight", 0.0))
+    temporal_geometry_aux_shape_stats_weight = float(temporal_geometry_aux_cfg.get("shape_stats_weight", 0.0))
     temporal_geometry_aux_num_surface_points = int(temporal_geometry_aux_cfg.get("num_surface_points", 32))
+    temporal_geometry_aux_shape_stats_num_points = int(
+        temporal_geometry_aux_cfg.get("shape_stats_num_points", temporal_geometry_aux_num_surface_points)
+    )
+    temporal_geometry_aux_shape_stats_sdf_temperature = float(
+        temporal_geometry_aux_cfg.get("shape_stats_sdf_temperature", 0.05)
+    )
+    temporal_geometry_aux_shape_stats_knn_k = int(temporal_geometry_aux_cfg.get("shape_stats_knn_k", 8))
+    temporal_geometry_aux_shape_stats_min_weight_mass = float(
+        temporal_geometry_aux_cfg.get("shape_stats_min_weight_mass", 1e-4)
+    )
+    temporal_geometry_aux_shape_stats_radius_weight = float(
+        temporal_geometry_aux_cfg.get("shape_stats_radius_weight", 1.0)
+    )
+    temporal_geometry_aux_shape_stats_covariance_weight = float(
+        temporal_geometry_aux_cfg.get("shape_stats_covariance_weight", 1.0)
+    )
+    temporal_geometry_aux_shape_stats_knn_weight = float(
+        temporal_geometry_aux_cfg.get("shape_stats_knn_weight", 1.0)
+    )
     temporal_geometry_aux_decoder_num_chunks = int(temporal_geometry_aux_cfg.get("decoder_num_chunks", 8192))
     temporal_geometry_aux_fallback_consecutive = bool(temporal_geometry_aux_cfg.get("fallback_consecutive", False))
     temporal_geometry_aux_skip_first_spatial_parts = int(temporal_geometry_aux_cfg.get("skip_first_spatial_parts", 0))
@@ -2202,6 +2606,7 @@ def main():
         or temporal_geometry_aux_surface_weight > 0.0
         or temporal_geometry_aux_scale_weight > 0.0
         or temporal_geometry_aux_accel_weight > 0.0
+        or temporal_geometry_aux_shape_stats_weight > 0.0
     )
     if temporal_geometry_aux_active:
         logger.info(
@@ -2211,7 +2616,9 @@ def main():
             f"surface_weight={temporal_geometry_aux_surface_weight}, "
             f"scale_weight={temporal_geometry_aux_scale_weight}, "
             f"accel_weight={temporal_geometry_aux_accel_weight}, "
+            f"shape_stats_weight={temporal_geometry_aux_shape_stats_weight}, "
             f"num_surface_points={temporal_geometry_aux_num_surface_points}, "
+            f"shape_stats_num_points={temporal_geometry_aux_shape_stats_num_points}, "
             f"fallback_consecutive={temporal_geometry_aux_fallback_consecutive}, "
             f"skip_first_spatial_parts={temporal_geometry_aux_skip_first_spatial_parts}, "
             f"physics_skip_first_spatial_parts={temporal_geometry_aux_physics_skip_first_spatial_parts}. "
@@ -2220,6 +2627,54 @@ def main():
         )
     elif accelerator.is_main_process:
         logger.info("Temporal-geometry auxiliary supervision disabled.\n")
+
+    representation_alignment_cfg = configs["train"].get("representation_alignment", {})
+    if not hasattr(representation_alignment_cfg, "get"):
+        representation_alignment_cfg = {}
+    representation_alignment_enabled = bool(representation_alignment_cfg.get("enabled", False))
+    representation_alignment_modes = set(str(mode) for mode in representation_alignment_cfg.get("modes", ["physics"]))
+    representation_alignment_block_ids = [
+        int(block_id) for block_id in representation_alignment_cfg.get("block_ids", [9, 15])
+    ]
+    representation_alignment_direct_weight = float(representation_alignment_cfg.get("direct_weight", 0.0))
+    representation_alignment_relational_weight = float(representation_alignment_cfg.get("relational_weight", 0.0))
+    representation_alignment_projector_hidden_dim = int(
+        representation_alignment_cfg.get("projector_hidden_dim", 1024)
+    )
+    representation_alignment_sigma_power = float(representation_alignment_cfg.get("sigma_power", 1.0))
+    representation_alignment_max_sigma_cfg = representation_alignment_cfg.get("max_sigma", None)
+    representation_alignment_max_sigma = (
+        None if representation_alignment_max_sigma_cfg is None else float(representation_alignment_max_sigma_cfg)
+    )
+    representation_alignment_fallback_consecutive = bool(
+        representation_alignment_cfg.get("fallback_consecutive", temporal_geometry_aux_fallback_consecutive)
+    )
+    representation_alignment_skip_first_spatial_parts = int(
+        representation_alignment_cfg.get("skip_first_spatial_parts", temporal_geometry_aux_skip_first_spatial_parts)
+    )
+    representation_alignment_active = representation_alignment_enabled and (
+        representation_alignment_direct_weight > 0.0
+        or representation_alignment_relational_weight > 0.0
+    )
+    representation_alignment_projector = None
+    if representation_alignment_active:
+        representation_alignment_projector = RepresentationAlignmentProjector(
+            block_ids=representation_alignment_block_ids,
+            hidden_dim=int(transformer.inner_dim),
+            target_dim=int(transformer.config.in_channels),
+            projector_hidden_dim=representation_alignment_projector_hidden_dim,
+        )
+        logger.info(
+            "Representation alignment enabled: "
+            f"modes={sorted(representation_alignment_modes)}, "
+            f"block_ids={representation_alignment_block_ids}, "
+            f"direct_weight={representation_alignment_direct_weight}, "
+            f"relational_weight={representation_alignment_relational_weight}, "
+            f"sigma_power={representation_alignment_sigma_power}, "
+            f"max_sigma={representation_alignment_max_sigma}.\n"
+        )
+    elif accelerator.is_main_process:
+        logger.info("Representation alignment disabled.\n")
 
     layout_pose_aux_init_path = args.load_layout_pose_aux_head or _checkpoint_aux_head_path(
         args.load_pretrained_model,
@@ -2231,8 +2686,19 @@ def main():
         args.load_pretrained_model_ckpt,
         "room_layout_aux_head.pt",
     )
+    representation_alignment_init_path = _checkpoint_aux_head_path(
+        args.load_pretrained_model,
+        args.load_pretrained_model_ckpt,
+        "representation_alignment_projector.pt",
+    )
     _load_aux_head_state_if_available(layout_pose_aux_head, layout_pose_aux_init_path, "layout/pose", logger)
     _load_aux_head_state_if_available(room_layout_aux_head, room_layout_aux_init_path, "room-layout", logger)
+    _load_aux_head_state_if_available(
+        representation_alignment_projector,
+        representation_alignment_init_path,
+        "representation-alignment",
+        logger,
+    )
 
     freeze_transformer_value = configs["train"].get("freeze_transformer", False)
     if isinstance(freeze_transformer_value, str):
@@ -2345,6 +2811,11 @@ def main():
                             unwrapped.state_dict(),
                             os.path.join(output_dir, "room_layout_aux_head.pt"),
                         )
+                    elif isinstance(unwrapped, RepresentationAlignmentProjector):
+                        torch.save(
+                            unwrapped.state_dict(),
+                            os.path.join(output_dir, "representation_alignment_projector.pt"),
+                        )
                     else:
                         save_pretrained = getattr(unwrapped, "save_pretrained", None)
                         if callable(save_pretrained):
@@ -2404,6 +2875,10 @@ def main():
                     aux_path = os.path.join(input_dir, "room_layout_aux_head.pt")
                     if os.path.exists(aux_path):
                         model.load_state_dict(torch.load(aux_path, map_location="cpu"))
+                elif isinstance(unwrapped, RepresentationAlignmentProjector):
+                    aux_path = os.path.join(input_dir, "representation_alignment_projector.pt")
+                    if os.path.exists(aux_path):
+                        model.load_state_dict(torch.load(aux_path, map_location="cpu"))
                 else:
                     # Unknown model; skip
                     pass
@@ -2441,6 +2916,10 @@ def main():
             params.extend(aux_params)
     if room_layout_aux_head is not None:
         aux_params = [param for param in room_layout_aux_head.parameters() if param.requires_grad]
+        if aux_params:
+            params.extend(aux_params)
+    if representation_alignment_projector is not None:
+        aux_params = [param for param in representation_alignment_projector.parameters() if param.requires_grad]
         if aux_params:
             params.extend(aux_params)
 
@@ -2559,6 +3038,8 @@ def main():
         prepare_items.append(layout_pose_aux_head)
     if room_layout_aux_head is not None:
         prepare_items.append(room_layout_aux_head)
+    if representation_alignment_projector is not None:
+        prepare_items.append(representation_alignment_projector)
     prepared_items = accelerator.prepare(*prepare_items)
     (
         transformer,
@@ -2581,6 +3062,9 @@ def main():
         optional_prepared_loaders = optional_prepared_loaders[1:]
     if room_layout_aux_head is not None:
         room_layout_aux_head = optional_prepared_loaders[0]
+        optional_prepared_loaders = optional_prepared_loaders[1:]
+    if representation_alignment_projector is not None:
+        representation_alignment_projector = optional_prepared_loaders[0]
     print(
         f"[DEBUG prepare done] rank={accelerator.process_index} "
         f"elapsed={time.perf_counter() - prepare_start_time:.2f}s",
@@ -2697,11 +3181,20 @@ def main():
     memory_training_modes = set(memory_training_cfg.get("modes", ["4d", "physics"]))
     memory_min_visibility = float(memory_training_cfg.get("min_visibility", 0.2))
     memory_update_during_training = bool(memory_training_cfg.get("update_memory", False))
+    memory_update_min_visibility = float(
+        memory_training_cfg.get("update_min_visibility", memory_min_visibility)
+    )
+    memory_update_min_confidence = float(memory_training_cfg.get("update_min_confidence", 0.0))
+    memory_update_non_border_only = bool(memory_training_cfg.get("update_non_border_only", False))
+    memory_update_context_only = bool(memory_training_cfg.get("update_context_only", False))
     memory_use_relative_pose = bool(memory_training_cfg.get("use_relative_pose", False))
     pose_training_cfg = configs["train"].get("object_pose", {}) or {}
     pose_translation_weight = float(pose_training_cfg.get("translation_weight", 0.0))
     pose_rotation_weight = float(pose_training_cfg.get("rotation_weight", 0.0))
+    pose_scale_weight = float(pose_training_cfg.get("scale_weight", 0.0))
     pose_smoothness_weight = float(pose_training_cfg.get("smoothness_weight", 0.0))
+    pose_huber_beta = float(pose_training_cfg.get("huber_beta", 0.05))
+    pose_scene_scale_min = float(pose_training_cfg.get("scene_scale_min", 1e-3))
 
     # choose the cleanest timestep (min sigma) for "history" tokens
     _sigmas_all = noise_scheduler.sigmas.to(device=accelerator.device)
@@ -3047,7 +3540,42 @@ def main():
             trace_sequence_parallel_event("train.after_batch_broadcast", active=sequence_parallel_active, batch_keys=sorted(batch.keys()))
             _debug_timing("batch")
 
+            dual_spatial_full_conditioning = bool(
+                configs["train"].get("dual_spatial_full_conditioning", False)
+            )
+            random_full_frame_conditioning_prob = float(
+                configs["train"].get("random_full_frame_conditioning_prob", 0.0)
+            )
+            if random_full_frame_conditioning_prob < 0.0 or random_full_frame_conditioning_prob > 1.0:
+                raise ValueError(
+                    "train.random_full_frame_conditioning_prob must be in [0, 1]"
+                )
+            if dual_spatial_full_conditioning and random_full_frame_conditioning_prob > 0.0:
+                raise ValueError(
+                    "train.random_full_frame_conditioning_prob is mutually exclusive with "
+                    "train.dual_spatial_full_conditioning"
+                )
+
             images_hw3 = batch["images"] # [N, H, W, 3]
+            random_full_frame_conditioning_active = torch.tensor(False, device=accelerator.device)
+            if random_full_frame_conditioning_prob > 0.0:
+                if "images_full" not in batch:
+                    if mode == "physics":
+                        raise ValueError(
+                            "train.random_full_frame_conditioning_prob requires "
+                            "dataset.return_full_frame_conditioning=true for physics batches"
+                        )
+                else:
+                    use_full_condition = (
+                        torch.rand((), device=accelerator.device)
+                        < random_full_frame_conditioning_prob
+                    )
+                    use_full_condition = _replicate_tensor_from_main_process(
+                        use_full_condition, active=sequence_parallel_active
+                    )
+                    random_full_frame_conditioning_active = use_full_condition
+                    if bool(use_full_condition.item()):
+                        images_hw3 = batch["images_full"]
             images_hw3 = apply_advanced_image_masking(images_hw3, batch["num_parts"], mode)
             with torch.no_grad():
                 preprocess_kwargs = {
@@ -3076,23 +3604,59 @@ def main():
             # Group indices by objects using num_parts
             num_parts = batch["num_parts"].to(accelerator.device) # [M]
             num_objects = num_parts.shape[0]
-            # Use only per-part single-image DINO tokens
+            # Default condition: per-part/per-frame image tokens. With object-mask
+            # conditioning these are the masked local object crops.
             image_embeds = single_tokens  # [N, Ts, D]
+            image_embeds_spatial = None
+
+            if dual_spatial_full_conditioning and mode == "physics":
+                if "num_frames" not in batch or "num_spatial_parts" not in batch:
+                    raise ValueError(
+                        "train.dual_spatial_full_conditioning requires physics spatiotemporal-grid batches"
+                    )
+                if "images_full" not in batch:
+                    raise ValueError(
+                        "train.dual_spatial_full_conditioning requires dataset.return_full_frame_conditioning=true"
+                    )
+                images_full_hw3 = batch["images_full"]
+                with torch.no_grad():
+                    preprocess_kwargs_full = {
+                        "images": images_full_hw3,
+                        "return_tensors": "pt",
+                    }
+                    if target_image_size is not None:
+                        target_size = {"height": target_image_size, "width": target_image_size}
+                        preprocess_kwargs_full["size"] = target_size
+                        preprocess_kwargs_full["crop_size"] = target_size
+                        preprocess_kwargs_full["do_resize"] = True
+                        preprocess_kwargs_full["do_center_crop"] = False
+                    pixel_values_full = feature_extractor_dinov2(**preprocess_kwargs_full).pixel_values
+                pixel_values_full = pixel_values_full.to(device=accelerator.device, dtype=weight_dtype)
+                with torch.no_grad():
+                    image_embeds_spatial = image_encoder_dinov2(pixel_values_full).last_hidden_state
 
             negative_image_embeds = torch.zeros_like(image_embeds)
+            negative_image_embeds_spatial = (
+                torch.zeros_like(image_embeds_spatial) if image_embeds_spatial is not None else None
+            )
 
             if configs["train"]["cfg_dropout_prob"] > 0:
                 # Drop entire conditions per part/frame so multi-frame objects do not lose all context at once
                 dropout_mask = torch.rand(image_embeds.shape[0], device=accelerator.device) < configs["train"]["cfg_dropout_prob"]  # [N]
                 if dropout_mask.any():
                     image_embeds[dropout_mask] = negative_image_embeds[dropout_mask]
+                    if image_embeds_spatial is not None:
+                        image_embeds_spatial[dropout_mask] = negative_image_embeds_spatial[dropout_mask]
 
             if configs["train"]["occlusion_dropout_prob"] > 0:
                 dropout_mask = torch.rand_like(image_embeds, device=accelerator.device) < configs["train"]["occlusion_dropout_prob"]
                 if dropout_mask.any():
                     image_embeds[dropout_mask] = negative_image_embeds[dropout_mask]
+                    if image_embeds_spatial is not None:
+                        image_embeds_spatial[dropout_mask] = negative_image_embeds_spatial[dropout_mask]
             trace_sequence_parallel_event("train.before_image_embeds_broadcast", image_embeds, active=sequence_parallel_active)
             image_embeds = _replicate_tensor_from_main_process(image_embeds, active=sequence_parallel_active)
+            image_embeds_spatial = _replicate_tensor_from_main_process(image_embeds_spatial, active=sequence_parallel_active)
             trace_sequence_parallel_event("train.after_image_embeds_broadcast", image_embeds, active=sequence_parallel_active)
 
             part_surfaces = batch["part_surfaces"] # [N, P, 6]
@@ -3249,6 +3813,7 @@ def main():
             trace_sequence_parallel_event("train.after_condition_broadcasts", active=sequence_parallel_active)
 
             memory_forward_kwargs = {}
+            memory_update_eligible_ratio_for_log = None
             visibility_valid_flat = batch.get("visibility_valid")
             memory_labels_valid = (
                 visibility_valid_flat is not None
@@ -3309,12 +3874,18 @@ def main():
                         batch["object_quaternion_xyzw"].to(accelerator.device, torch.float32),
                         memory_frames, memory_objects,
                     )
+                    scale_grid = None
+                    if "object_scale" in batch:
+                        scale_grid, _ = frame_major_tensor(
+                            batch["object_scale"].to(accelerator.device, torch.float32),
+                            memory_frames, memory_objects,
+                        )
                     pose_valid_grid, _ = frame_major_tensor(
                         batch["object_pose_valid"].to(accelerator.device, torch.bool),
                         memory_frames, memory_objects,
                     )
                     memory_relative_pose = relative_object_pose(
-                        translation_grid, rotation_grid, canonical_indices
+                        translation_grid, rotation_grid, canonical_indices, scale=scale_grid
                     ).to(latents.dtype)
                     memory_relative_pose = torch.where(
                         pose_valid_grid[..., None],
@@ -3323,26 +3894,56 @@ def main():
                     )
                 object_memory = accelerator.unwrap_model(transformer).initialize_object_memory(canonical)
                 object_memory = ObjectMemoryState(object_memory.tokens, canonical_confidence)
+                memory_update_mask = memory_valid.clone()
+                if memory_update_min_visibility > 0.0:
+                    memory_update_mask = memory_update_mask & (visibility_grid >= memory_update_min_visibility)
+                memory_confidence_grid = quality_grid * non_border_grid.to(quality_grid.dtype)
+                if memory_update_min_confidence > 0.0:
+                    memory_update_mask = memory_update_mask & (memory_confidence_grid >= memory_update_min_confidence)
+                if memory_update_non_border_only:
+                    memory_update_mask = memory_update_mask & non_border_grid.bool()
+                if memory_update_context_only:
+                    if context_grid is not None:
+                        memory_update_mask = memory_update_mask & context_grid.bool()
+                    else:
+                        memory_update_mask = torch.zeros_like(memory_update_mask)
+                memory_update_gate = memory_update_mask.to(visibility_grid.dtype)
+                if memory_update_during_training:
+                    memory_update_eligible_ratio_for_log = memory_update_gate.mean().detach()
                 memory_forward_kwargs = {
                     "object_memory": object_memory,
                     "memory_evidence": clean_grid,
-                    "memory_visibility": visibility_grid * memory_valid.to(visibility_grid.dtype),
-                    "memory_confidence": (quality_grid * non_border_grid.to(quality_grid.dtype)
-                                          * memory_valid.to(quality_grid.dtype)),
+                    "memory_visibility": visibility_grid * memory_update_gate,
+                    "memory_confidence": memory_confidence_grid * memory_update_gate,
                     "memory_relative_pose": memory_relative_pose,
                     "update_object_memory": memory_update_during_training,
                 }
 
+            representation_alignment_step_active = (
+                representation_alignment_active
+                and representation_alignment_projector is not None
+                and mode in representation_alignment_modes
+            )
+
             trace_sequence_parallel_event("train.before_transformer", latent_model_input, active=sequence_parallel_active, mode=mode)
+            transformer_forward_kwargs = {
+                "hidden_states": latent_model_input,
+                "timestep": timesteps,
+                "encoder_hidden_states": image_embeds,
+                "attention_kwargs": attn_kwargs,
+                "camera_params": camera_params,
+                "frame_time": frame_time,
+                "has_camera": has_camera,
+                "physics_context": physics_context,
+                "return_representation_features": representation_alignment_step_active,
+                "representation_feature_block_ids": representation_alignment_block_ids if representation_alignment_step_active else None,
+            }
+            if image_embeds_spatial is not None:
+                transformer_forward_kwargs["encoder_hidden_states_temporal"] = image_embeds
+                transformer_forward_kwargs["encoder_hidden_states_spatial"] = image_embeds_spatial
+
             transformer_output = _profiled_transformer_forward(
-                hidden_states=latent_model_input,
-                timestep=timesteps,
-                encoder_hidden_states=image_embeds,
-                attention_kwargs=attn_kwargs,
-                camera_params=camera_params,
-                frame_time=frame_time,
-                has_camera=has_camera,
-                physics_context=physics_context,
+                **transformer_forward_kwargs,
                 **memory_forward_kwargs,
             )
             model_pred = transformer_output.sample
@@ -3367,11 +3968,22 @@ def main():
             geometry_image_mask_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
             geometry_image_empty_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
             geometry_image_valid_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
+            representation_alignment_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            representation_alignment_direct_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            representation_alignment_relational_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            representation_alignment_weight_mean = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            representation_alignment_pair_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
+            representation_alignment_block_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
             temporal_geometry_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
             temporal_geometry_latent_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
             temporal_geometry_surface_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
             temporal_geometry_scale_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
             temporal_geometry_accel_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            temporal_geometry_shape_stats_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            temporal_geometry_shape_radius_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            temporal_geometry_shape_cov_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            temporal_geometry_shape_knn_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            temporal_geometry_shape_mass = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
             temporal_geometry_pair_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
             temporal_geometry_object_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
             layout_latents = None
@@ -3380,6 +3992,28 @@ def main():
             layout_pose_step_active = use_room_aux and layout_pose_aux_head is not None
             room_layout_step_active = use_room_aux and room_layout_aux_head is not None
             geometry_field_step_active = geometry_aux_active and mode in geometry_aux_modes
+            if representation_alignment_step_active:
+                representation_features = transformer_output.representation_features or {}
+                projected_representation_features = representation_alignment_projector(representation_features)
+                representation_alignment_loss, representation_alignment_terms = _compute_representation_alignment_loss(
+                    projected_features=projected_representation_features,
+                    target_latents=latents,
+                    num_parts=num_parts,
+                    num_frames=batch.get("num_frames"),
+                    num_spatial_parts=batch.get("num_spatial_parts"),
+                    sigmas=sigmas,
+                    direct_weight=representation_alignment_direct_weight,
+                    relational_weight=representation_alignment_relational_weight,
+                    sigma_power=representation_alignment_sigma_power,
+                    max_sigma=representation_alignment_max_sigma,
+                    fallback_consecutive=representation_alignment_fallback_consecutive,
+                    skip_first_spatial_parts=representation_alignment_skip_first_spatial_parts,
+                )
+                representation_alignment_direct_loss = representation_alignment_terms["direct"]
+                representation_alignment_relational_loss = representation_alignment_terms["relational"]
+                representation_alignment_weight_mean = representation_alignment_terms["weight"]
+                representation_alignment_pair_count = representation_alignment_terms["pairs"]
+                representation_alignment_block_count = representation_alignment_terms["blocks"]
             if use_room_aux and (layout_pose_aux_head is not None or room_layout_aux_head is not None):
                 clean_latents_for_aux = _predict_clean_latents(
                     raw_model_pred=raw_model_pred,
@@ -3534,16 +4168,29 @@ def main():
                     surface_weight=temporal_geometry_aux_surface_weight,
                     scale_weight=temporal_geometry_aux_scale_weight,
                     accel_weight=temporal_geometry_aux_accel_weight,
+                    shape_stats_weight=temporal_geometry_aux_shape_stats_weight,
                     num_surface_points=temporal_geometry_aux_num_surface_points,
+                    shape_stats_num_points=temporal_geometry_aux_shape_stats_num_points,
                     decoder_num_chunks=temporal_geometry_aux_decoder_num_chunks,
                     decoder_dtype=weight_dtype,
                     fallback_consecutive=temporal_geometry_aux_fallback_consecutive,
                     skip_first_spatial_parts=temporal_geometry_skip_first_spatial_parts,
+                    shape_stats_sdf_temperature=temporal_geometry_aux_shape_stats_sdf_temperature,
+                    shape_stats_knn_k=temporal_geometry_aux_shape_stats_knn_k,
+                    shape_stats_min_weight_mass=temporal_geometry_aux_shape_stats_min_weight_mass,
+                    shape_stats_radius_weight=temporal_geometry_aux_shape_stats_radius_weight,
+                    shape_stats_covariance_weight=temporal_geometry_aux_shape_stats_covariance_weight,
+                    shape_stats_knn_weight=temporal_geometry_aux_shape_stats_knn_weight,
                 )
                 temporal_geometry_latent_loss = temporal_geometry_terms["latent"]
                 temporal_geometry_surface_loss = temporal_geometry_terms["surface"]
                 temporal_geometry_scale_loss = temporal_geometry_terms["scale"]
                 temporal_geometry_accel_loss = temporal_geometry_terms["accel"]
+                temporal_geometry_shape_stats_loss = temporal_geometry_terms["shape_stats"]
+                temporal_geometry_shape_radius_loss = temporal_geometry_terms["shape_radius"]
+                temporal_geometry_shape_cov_loss = temporal_geometry_terms["shape_cov"]
+                temporal_geometry_shape_knn_loss = temporal_geometry_terms["shape_knn"]
+                temporal_geometry_shape_mass = temporal_geometry_terms["shape_mass"]
                 temporal_geometry_pair_count = temporal_geometry_terms["pairs"]
                 temporal_geometry_object_count = temporal_geometry_terms["objects"]
             _debug_timing("aux")
@@ -3602,6 +4249,7 @@ def main():
 
             pose_translation_loss = torch.tensor(0.0, device=accelerator.device)
             pose_rotation_loss = torch.tensor(0.0, device=accelerator.device)
+            pose_scale_loss = torch.tensor(0.0, device=accelerator.device)
             pose_smoothness_loss = torch.tensor(0.0, device=accelerator.device)
             predicted_pose = transformer_output.object_pose
             pose_targets_available = (
@@ -3620,19 +4268,57 @@ def main():
                 target_quaternion = target_quaternion / target_quaternion.norm(
                     dim=-1, keepdim=True
                 ).clamp_min(1e-8)
+                target_scale = batch.get("object_scale", None)
+                if target_scale is not None:
+                    target_scale = target_scale.to(device=accelerator.device, dtype=torch.float32).clamp_min(1e-8)
                 pose_valid = batch["object_pose_valid"].to(
                     device=accelerator.device, dtype=torch.bool
                 )
                 if pose_valid.any():
                     predicted_translation = predicted_pose.translation.float()
                     predicted_quaternion = predicted_pose.rotation.float()
-                    pose_translation_loss = tF.mse_loss(
-                        predicted_translation[pose_valid], target_translation[pose_valid]
+                    predicted_scale = (
+                        predicted_pose.scale.float().clamp_min(1e-8)
+                        if predicted_pose.scale is not None else None
+                    )
+                    frame_count = attn_kwargs["num_frames"]
+                    object_count = attn_kwargs["num_parts"]
+                    target_t_grid_for_scale, scale_grid_valid = frame_major_tensor(
+                        target_translation, frame_count, object_count
+                    )
+                    pose_valid_grid_for_scale, _ = frame_major_tensor(
+                        pose_valid, frame_count, object_count
+                    )
+                    scale_grid_valid = scale_grid_valid & pose_valid_grid_for_scale
+                    masked_translation = target_t_grid_for_scale.masked_fill(
+                        ~scale_grid_valid[..., None], 0.0
+                    )
+                    valid_count_for_scale = scale_grid_valid.sum(dim=(1, 2)).clamp_min(1).to(torch.float32)
+                    center = masked_translation.sum(dim=(1, 2)) / valid_count_for_scale[:, None]
+                    distances = (target_t_grid_for_scale - center[:, None, None]).norm(dim=-1)
+                    distances = distances.masked_fill(~scale_grid_valid, 0.0)
+                    scene_scale = distances.amax(dim=(1, 2)).clamp_min(pose_scene_scale_min)
+                    scene_scale_grid = scene_scale[:, None, None].expand_as(scale_grid_valid)
+                    scene_scale_flat = scene_scale_grid[scale_grid_valid]
+
+                    pose_translation_loss = tF.smooth_l1_loss(
+                        (predicted_translation[pose_valid] - target_translation[pose_valid])
+                        / scene_scale_flat[:, None],
+                        torch.zeros_like(predicted_translation[pose_valid]),
+                        beta=pose_huber_beta,
                     )
                     quaternion_dot = (
                         predicted_quaternion[pose_valid] * target_quaternion[pose_valid]
                     ).sum(dim=-1).abs().clamp(max=1.0 - 1e-7)
-                    pose_rotation_loss = (2.0 * torch.acos(quaternion_dot)).mean()
+                    quaternion_angle = 2.0 * torch.acos(quaternion_dot)
+                    pose_rotation_loss = tF.smooth_l1_loss(
+                        quaternion_angle, torch.zeros_like(quaternion_angle), beta=pose_huber_beta
+                    )
+                    if predicted_scale is not None and target_scale is not None:
+                        log_scale_error = predicted_scale[pose_valid].log() - target_scale[pose_valid].log()
+                        pose_scale_loss = tF.smooth_l1_loss(
+                            log_scale_error, torch.zeros_like(log_scale_error), beta=pose_huber_beta
+                        )
 
                     frame_count = attn_kwargs["num_frames"]
                     object_count = attn_kwargs["num_parts"]
@@ -3679,6 +4365,7 @@ def main():
             loss = base_loss + cons_weight * consistency_loss
             loss = loss + pose_translation_weight * pose_translation_loss
             loss = loss + pose_rotation_weight * pose_rotation_loss
+            loss = loss + pose_scale_weight * pose_scale_loss
             loss = loss + pose_smoothness_weight * pose_smoothness_loss
             if layout_pose_step_active:
                 loss = loss + layout_pose_aux_weight * layout_pose_loss
@@ -3688,6 +4375,8 @@ def main():
                 loss = loss + geometry_aux_weight * geometry_field_loss
             if geometry_image_aux_step_active:
                 loss = loss + geometry_image_aux_weight * geometry_image_loss
+            if representation_alignment_step_active:
+                loss = loss + representation_alignment_loss
             if temporal_geometry_step_active:
                 loss = loss + temporal_geometry_loss
 
@@ -3706,6 +4395,8 @@ def main():
                 "camera_condition_proj",
                 "frame_time_proj",
                 "physics_condition_proj",
+                "object_memory",
+                "object_pose_head",
             ):
                 module = getattr(base_transformer, attr, None)
                 if module is None:
@@ -3723,7 +4414,7 @@ def main():
                 loss = loss + zero_loss
 
             aux_zero_refs = []
-            for aux_head in (layout_pose_aux_head, room_layout_aux_head):
+            for aux_head in (layout_pose_aux_head, room_layout_aux_head, representation_alignment_projector):
                 if aux_head is None:
                     continue
                 aux_zero_refs.extend(param for param in aux_head.parameters() if param.requires_grad)
@@ -3825,6 +4516,14 @@ def main():
                 f"{mode}_loss": loss.item(),
                 f"{mode}_loss_base": base_loss_for_log.item(),
             }
+            if random_full_frame_conditioning_prob > 0.0:
+                logs["conditioning/random_full_frame_active"] = float(
+                    random_full_frame_conditioning_active.detach().float().item()
+                )
+            if memory_update_eligible_ratio_for_log is not None:
+                logs["object_memory/update_eligible_ratio"] = accelerator.gather(
+                    memory_update_eligible_ratio_for_log
+                ).mean().item()
             # Log DF stats if enabled
             if df_enabled and ("context_mask" in locals()) and (context_mask is not None):
                 with torch.no_grad():
@@ -3840,6 +4539,17 @@ def main():
                     f"{mode}_loss_consistency": consistency_loss_for_log.item(),
                     f"{mode}_loss_total": (base_loss_log + configs["train"]["consistency_loss_weight"] * consistency_loss_for_log).item(),
                 })
+            if predicted_pose is not None:
+                pose_logs = {}
+                if pose_translation_weight > 0.0:
+                    pose_logs["loss_object_pose_translation"] = pose_translation_loss.item()
+                if pose_rotation_weight > 0.0:
+                    pose_logs["loss_object_pose_rotation"] = pose_rotation_loss.item()
+                if pose_scale_weight > 0.0:
+                    pose_logs["loss_object_pose_scale"] = pose_scale_loss.item()
+                if pose_smoothness_weight > 0.0:
+                    pose_logs["loss_object_pose_smoothness"] = pose_smoothness_loss.item()
+                logs.update(pose_logs)
             if layout_pose_step_active:
                 valid_count = accelerator.gather(layout_pose_valid_count.detach()).sum()
                 if int(valid_count.item()) > 0:
@@ -3879,6 +4589,17 @@ def main():
                     if geometry_image_aux_empty_weight > 0.0:
                         geometry_image_logs["loss_geometry_image_empty"] = geometry_image_empty_loss.item()
                     logs.update(geometry_image_logs)
+            if representation_alignment_step_active:
+                rep_pair_count = accelerator.gather(representation_alignment_pair_count.detach()).sum()
+                rep_block_count = accelerator.gather(representation_alignment_block_count.detach()).sum()
+                logs.update({
+                    "loss_representation_alignment": representation_alignment_loss.item(),
+                    "loss_representation_alignment_direct": representation_alignment_direct_loss.item(),
+                    "loss_representation_alignment_relational": representation_alignment_relational_loss.item(),
+                    "representation_alignment_weight": representation_alignment_weight_mean.item(),
+                    "representation_alignment_pairs": int(rep_pair_count.item()),
+                    "representation_alignment_blocks": int(rep_block_count.item()),
+                })
             if temporal_geometry_step_active:
                 pair_count = accelerator.gather(temporal_geometry_pair_count.detach()).sum()
                 object_count = accelerator.gather(temporal_geometry_object_count.detach()).sum()
@@ -3895,6 +4616,12 @@ def main():
                     temporal_logs["loss_temporal_geometry_scale"] = temporal_geometry_scale_loss.item()
                 if temporal_geometry_aux_accel_weight > 0.0:
                     temporal_logs["loss_temporal_geometry_accel"] = temporal_geometry_accel_loss.item()
+                if temporal_geometry_aux_shape_stats_weight > 0.0:
+                    temporal_logs["loss_temporal_geometry_shape_stats"] = temporal_geometry_shape_stats_loss.item()
+                    temporal_logs["loss_temporal_geometry_shape_radius"] = temporal_geometry_shape_radius_loss.item()
+                    temporal_logs["loss_temporal_geometry_shape_cov"] = temporal_geometry_shape_cov_loss.item()
+                    temporal_logs["loss_temporal_geometry_shape_knn"] = temporal_geometry_shape_knn_loss.item()
+                    temporal_logs["temporal_geometry_shape_mass"] = temporal_geometry_shape_mass.item()
                 logs.update(temporal_logs)
             if use_ema_for_transformer:
                 ema_transformer.step(transformer.parameters())
@@ -3938,6 +4665,13 @@ def main():
                     image_parts.append(f"empty: {logs['loss_geometry_image_empty']:.4f}")
                 image_parts.append(f"valid: {logs['geometry_image_valid']}")
                 msg += f", loss_geometry_image: {logs['loss_geometry_image']:.4f} ({', '.join(image_parts)})"
+            if 'loss_representation_alignment' in logs:
+                msg += (
+                    f", loss_repr_align: {logs['loss_representation_alignment']:.4f}"
+                    f" (direct: {logs['loss_representation_alignment_direct']:.4f}, "
+                    f"rel: {logs['loss_representation_alignment_relational']:.4f}, "
+                    f"pairs: {logs['representation_alignment_pairs']})"
+                )
             if 'loss_temporal_geometry' in logs:
                 temporal_parts = []
                 if "loss_temporal_geometry_latent" in logs:
@@ -3948,6 +4682,8 @@ def main():
                     temporal_parts.append(f"scale: {logs['loss_temporal_geometry_scale']:.4f}")
                 if "loss_temporal_geometry_accel" in logs:
                     temporal_parts.append(f"accel: {logs['loss_temporal_geometry_accel']:.4f}")
+                if "loss_temporal_geometry_shape_stats" in logs:
+                    temporal_parts.append(f"shape_stats: {logs['loss_temporal_geometry_shape_stats']:.4f}")
                 temporal_parts.append(f"pairs: {logs['temporal_geometry_pairs']}")
                 msg += f", loss_temporal_geometry: {logs['loss_temporal_geometry']:.4f} ({', '.join(temporal_parts)})"
             if use_ema_for_transformer and 'ema' in logs:
@@ -4019,6 +4755,20 @@ def main():
                             to_log["training/loss_geometry_image_mask"] = logs["loss_geometry_image_mask"]
                         if "loss_geometry_image_empty" in logs:
                             to_log["training/loss_geometry_image_empty"] = logs["loss_geometry_image_empty"]
+                    if "conditioning/random_full_frame_active" in logs:
+                        to_log["training/conditioning_random_full_frame_active"] = logs[
+                            "conditioning/random_full_frame_active"
+                        ]
+                    if "loss_representation_alignment" in logs:
+                        to_log.update({
+                            "training/loss_representation_alignment": logs["loss_representation_alignment"],
+                            "training/loss_representation_alignment_direct": logs["loss_representation_alignment_direct"],
+                            "training/loss_representation_alignment_relational": logs["loss_representation_alignment_relational"],
+                            "training/representation_alignment_weight": logs["representation_alignment_weight"],
+                            "training/representation_alignment_pairs": logs["representation_alignment_pairs"],
+                            "training/representation_alignment_blocks": logs["representation_alignment_blocks"],
+                            f"training_{mode}/loss_representation_alignment": logs["loss_representation_alignment"],
+                        })
                     if "loss_temporal_geometry" in logs:
                         to_log.update({
                             "training/loss_temporal_geometry": logs["loss_temporal_geometry"],
@@ -4034,6 +4784,12 @@ def main():
                             to_log["training/loss_temporal_geometry_scale"] = logs["loss_temporal_geometry_scale"]
                         if "loss_temporal_geometry_accel" in logs:
                             to_log["training/loss_temporal_geometry_accel"] = logs["loss_temporal_geometry_accel"]
+                        if "loss_temporal_geometry_shape_stats" in logs:
+                            to_log["training/loss_temporal_geometry_shape_stats"] = logs["loss_temporal_geometry_shape_stats"]
+                            to_log["training/loss_temporal_geometry_shape_radius"] = logs["loss_temporal_geometry_shape_radius"]
+                            to_log["training/loss_temporal_geometry_shape_cov"] = logs["loss_temporal_geometry_shape_cov"]
+                            to_log["training/loss_temporal_geometry_shape_knn"] = logs["loss_temporal_geometry_shape_knn"]
+                            to_log["training/temporal_geometry_shape_mass"] = logs["temporal_geometry_shape_mass"]
                     wandb.log(to_log, step=global_update_step)
                     if use_ema_for_transformer:
                         wandb.log({
@@ -4041,9 +4797,12 @@ def main():
                         }, step=global_update_step)
 
             # Save checkpoint
+            save_freq = configs["train"]["save_freq"]
+            save_freq_epoch = configs["train"]["save_freq_epoch"]
+            save_freq_epoch_steps = save_freq_epoch * updated_steps_per_epoch
             if (
-                global_update_step % configs["train"]["save_freq"] == 0  # 1. every `save_freq` steps
-                or global_update_step % (configs["train"]["save_freq_epoch"] * updated_steps_per_epoch) == 0  # 2. every `save_freq_epoch` epochs
+                (save_freq > 0 and global_update_step % save_freq == 0)  # 1. every `save_freq` steps
+                or (save_freq_epoch_steps > 0 and global_update_step % save_freq_epoch_steps == 0)  # 2. every `save_freq_epoch` epochs
                 or global_update_step == total_updated_steps # 3. last step of an epoch
                 # or global_update_step == 1 # 4. first step
             ): 
@@ -4058,10 +4817,15 @@ def main():
                 gc.collect()
 
             # Evaluate on the validation set
+            early_eval_freq = configs["train"]["early_eval_freq"]
+            early_eval = configs["train"]["early_eval"]
+            eval_freq = configs["train"]["eval_freq"]
+            eval_freq_epoch = configs["train"]["eval_freq_epoch"]
+            eval_freq_epoch_steps = eval_freq_epoch * updated_steps_per_epoch
             if args.max_val_steps > 0 and (
-                (global_update_step % configs["train"]["early_eval_freq"] == 0 and global_update_step < configs["train"]["early_eval"])  # 1. more frequently at the beginning
-                or global_update_step % configs["train"]["eval_freq"] == 0  # 2. every `eval_freq` steps
-                or global_update_step % (configs["train"]["eval_freq_epoch"] * updated_steps_per_epoch) == 0  # 3. every `eval_freq_epoch` epochs
+                (early_eval_freq > 0 and global_update_step % early_eval_freq == 0 and global_update_step < early_eval)  # 1. more frequently at the beginning
+                or (eval_freq > 0 and global_update_step % eval_freq == 0)  # 2. every `eval_freq` steps
+                or (eval_freq_epoch_steps > 0 and global_update_step % eval_freq_epoch_steps == 0)  # 3. every `eval_freq_epoch` epochs
                 or global_update_step == total_updated_steps # 4. last step of an epoch
                 or (global_update_step == 1 and not args.offline_wandb) # 5. first step
             ):  

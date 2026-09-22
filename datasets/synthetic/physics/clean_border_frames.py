@@ -21,6 +21,15 @@ def parse_args():
     p.add_argument("--min-frames", type=int, default=4)
     p.add_argument("--workers", type=int, default=32)
     p.add_argument(
+        "--object-prefix",
+        action="append",
+        default=None,
+        help=(
+            "Object name prefix to border-filter. Can be repeated. "
+            "Defaults to ball_ for backward compatibility."
+        ),
+    )
+    p.add_argument(
         "--drop-fully-occluded", action="store_true",
         help="Also remove visible-area-zero balls that remain in the amodal sensor view. Not recommended for memory training.",
     )
@@ -51,7 +60,11 @@ def mask_stats(path):
     return area, touches
 
 
-def enrich_sequence(frames, mask_cache, drop_fully_occluded=False):
+def monitored_object(name, prefixes):
+    return any(str(name).startswith(prefix) for prefix in prefixes)
+
+
+def enrich_sequence(frames, mask_cache, object_prefixes, drop_fully_occluded=False):
     records = []
     maxima = {}
     non_border_maxima = {}
@@ -67,33 +80,33 @@ def enrich_sequence(frames, mask_cache, drop_fully_occluded=False):
         for object_index, (name, _visible_path, amodal_path) in enumerate(
             zip(names, visible_paths, amodal_paths)
         ):
-            if name.startswith("ball_"):
-                a_area, border = mask_cache[amodal_path]
+            if monitored_object(name, object_prefixes):
+                a_area, border = mask_cache.get(amodal_path, (0, False))
                 v_area = int(round(float(visibility[object_index]) * a_area))
                 maxima[name] = max(maxima.get(name, 0), a_area)
                 if not border:
                     non_border_maxima[name] = max(non_border_maxima.get(name, 0), a_area)
             else:
-                # Non-ball masks do not participate in the removal policy.
+                # Unmonitored masks do not participate in the removal policy.
                 a_area, v_area, border = 0, 0, False
             visible_area.append(v_area)
             amodal_area.append(a_area)
             touches.append(border)
-        bad_ball = any(
+        bad_object = any(
             (
                 border
                 or amodal_area[object_index] == 0
                 or (drop_fully_occluded and visible_area[object_index] == 0)
             )
             for object_index, (name, border) in enumerate(zip(names, touches))
-            if name.startswith("ball_")
+            if monitored_object(name, object_prefixes)
         )
-        records.append((frame, visible_area, amodal_area, touches, bad_ball, frame_index(frame, fallback)))
+        records.append((frame, visible_area, amodal_area, touches, bad_object, frame_index(frame, fallback)))
 
     output = []
     removed = []
-    for frame, visible_area, amodal_area, touches, bad_ball, index in records:
-        if bad_ball:
+    for frame, visible_area, amodal_area, touches, bad_object, index in records:
+        if bad_object:
             removed.append(index)
             continue
         value = copy.deepcopy(frame)
@@ -105,7 +118,7 @@ def enrich_sequence(frames, mask_cache, drop_fully_occluded=False):
             expected = non_border_maxima.get(name, 0) or maxima.get(name, 0)
             coverage = (
                 min(max(area / max(expected, 1), 0.0), 1.0)
-                if name.startswith("ball_") else 1.0
+                if monitored_object(name, object_prefixes) else 1.0
             )
             sensor_coverage.append(coverage)
             quality.append(min(max(float(visibility[object_index]) * coverage, 0.0), 1.0))
@@ -124,6 +137,7 @@ def enrich_sequence(frames, mask_cache, drop_fully_occluded=False):
 
 def main():
     args = parse_args()
+    object_prefixes = tuple(args.object_prefix or ["ball_"])
     manifest = json.loads(args.manifest.read_text())
     ball_mask_paths = sorted({
         path
@@ -132,7 +146,7 @@ def main():
         for name, path in zip(
             frame.get("object_names", []), frame.get("amodal_mask_paths", [])
         )
-        if name.startswith("ball_") and path
+        if monitored_object(name, object_prefixes) and path
     })
     with ThreadPoolExecutor(max_workers=max(args.workers, 1)) as executor:
         mask_cache = dict(zip(ball_mask_paths, executor.map(mask_stats, ball_mask_paths)))
@@ -141,10 +155,11 @@ def main():
     report = {
         "source": str(args.manifest.resolve()),
         "policy": (
-            "remove a frame when any ball_* amodal mask touches a sensor border "
+            "remove a frame when any monitored object amodal mask touches a sensor border "
             "or has zero amodal area"
             + (" or has zero visible area" if args.drop_fully_occluded else "")
         ),
+        "object_prefixes": list(object_prefixes),
         "sequences_before": len(manifest),
         "frames_before": sum(len(frames) for frames in manifest.values()),
         "sequences": {},
@@ -152,7 +167,7 @@ def main():
     dropped_sequences = []
     for name, frames in manifest.items():
         retained, removed = enrich_sequence(
-            frames, mask_cache, drop_fully_occluded=args.drop_fully_occluded
+            frames, mask_cache, object_prefixes, drop_fully_occluded=args.drop_fully_occluded
         )
         if len(retained) < args.min_frames:
             dropped_sequences.append(name)

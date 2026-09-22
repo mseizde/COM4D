@@ -102,16 +102,13 @@ def _invert_mask(mask: Image.Image) -> Image.Image:
 
 def _gather_all_masks(folder: Path, num_objects: int) -> Optional[List[Image.Image]]:
     mask_sets = []
-    i = 0
-    while i < 10:
+    for i in range(max(0, int(num_objects))):
         suffix = f"object_00{i}.png"
         masks = _gather_masks(folder, suffix=suffix)
         if masks is None or len(masks) == 0:
             print(f"Warning: No masks found for object {i+1} with suffix '{suffix}'")
-            i += 1
             continue
         mask_sets.append(masks)
-        i += 1
 
     return mask_sets
 

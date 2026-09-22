@@ -33,6 +33,7 @@ import json
 import math
 import statistics
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -41,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 import trimesh
+from PIL import Image
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -50,8 +52,11 @@ PREPARE_INPUT = SCRIPT_DIR / "prepare_physics_inference_input.py"
 EVALUATE_PHYSICS = SCRIPT_DIR / "evaluate_physics.py"
 EVALUATE_RECONSTRUCTION = SCRIPT_DIR / "evaluate_reconstruction.py"
 RENDER_PREDICTION_GIFS = SCRIPT_DIR / "render_prediction_gifs.py"
+RENDER_HUMOTO_SPLIT_MASKS = SCRIPT_DIR / "render_humoto_split_masks.py"
 
 DEFAULT_DATASET_ROOT = Path("/mnt/mocap_b/work/com4d/datasets/synthetic/physics_compare")
+DEFAULT_HUMOTO_PROCESSED_ROOT = Path("/mnt/mocap_b/work/com4d/datasets/processed/HUMOTO")
+DEFAULT_HUMOTO_MANIFEST = REPO_ROOT / "dataset_json" / "humoto.json"
 DEFAULT_EVAL_ROOT = PROJECT_ROOT / "outputs" / "evaluation" / "physics_compare"
 DEFAULT_BASE_WEIGHTS = "pretrained_weights/TripoSG"
 QUICK_SAMPLES = ["two_ball_eval_000", "two_ball_eval_003", "two_ball_eval_007"]
@@ -148,6 +153,36 @@ def parse_model(raw: str) -> tuple[str, Path]:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dataset-root", type=Path, default=DEFAULT_DATASET_ROOT)
+    ap.add_argument("--dataset-kind", choices=("physics", "humoto"), default="physics")
+    ap.add_argument("--humoto-processed-root", type=Path, default=DEFAULT_HUMOTO_PROCESSED_ROOT)
+    ap.add_argument("--humoto-manifest", type=Path, default=DEFAULT_HUMOTO_MANIFEST)
+    ap.add_argument("--humoto-gt-glb-subdir", default="glb_frames")
+    ap.add_argument("--humoto-render-subdir", default="render")
+    ap.add_argument(
+        "--humoto-prepared-root",
+        type=Path,
+        default=None,
+        help=(
+            "Optional eval-style HUMOTO root with humoto_input/<sample>/ and humoto_gt/<sample>/, "
+            "for example /mnt/mocap_b/work/com4d/datasets/synthetic/humoto_eval_split_masks."
+        ),
+    )
+    ap.add_argument(
+        "--humoto-mask-mode",
+        choices=("foreground", "prepared", "split"),
+        default="foreground",
+        help=(
+            "foreground regenerates one non-white foreground mask; prepared copies masks from "
+            "--humoto-prepared-root; split renders geometry split masks from HUMOTO GT GLBs."
+        ),
+    )
+    ap.add_argument("--humoto-yaml-root", type=Path, default=Path("/mnt/mocap_b/work/com4d/datasets/raw/HUMOTO/humoto_0805"))
+    ap.add_argument("--humoto-dynamic-groups", default="actor,objects", help="For --humoto-mask-mode split: comma-separated actor,objects,static groups written to masks/.")
+    ap.add_argument("--humoto-static-groups", default="static", help="For --humoto-mask-mode split: comma-separated actor,objects,static groups written to masks_static/.")
+    ap.add_argument("--humoto-frame-start", type=int, default=None, help="Optional 1-based source frame start for HUMOTO samples.")
+    ap.add_argument("--humoto-frame-end", type=int, default=None, help="Optional inclusive 1-based source frame end for HUMOTO samples.")
+    ap.add_argument("--humoto-max-frames", type=int, default=32, help="Maximum HUMOTO frames to prepare after frame-range filtering; 0 keeps all.")
+    ap.add_argument("--humoto-mask-threshold", type=int, default=245, help="RGB values below this are treated as foreground for generated HUMOTO masks.")
     ap.add_argument("--eval-root", type=Path, default=DEFAULT_EVAL_ROOT)
     ap.add_argument(
         "--frames-dir",
@@ -201,6 +236,18 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--base-model-tag", default="base", help="Baseline tag used for paired statistical tests.")
     ap.add_argument("--base-weights-dir", default=DEFAULT_BASE_WEIGHTS)
     ap.add_argument("--num-tokens", type=int, default=1024)
+    ap.add_argument(
+        "--scene-num-parts",
+        type=int,
+        default=None,
+        help="Override static scene part count forwarded to inference_com4d.py. Defaults to 0 for physics and masks_static count for HUMOTO.",
+    )
+    ap.add_argument(
+        "--dynamic-num-parts",
+        type=int,
+        default=None,
+        help="Override dynamic object count forwarded to inference_com4d.py. Defaults to the object count discovered in masks/.",
+    )
     ap.add_argument("--dynamic-ar-block-size", type=int, default=4)
     ap.add_argument("--dynamic-max-memory-frames", type=int, default=8)
     ap.add_argument(
@@ -255,6 +302,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Forwarded to inference_com4d.py --unified_guidance.",
     )
+    ap.add_argument("--scene-guidance", "--scene_guidance", dest="scene_guidance", type=float, default=None, help="Forwarded to inference_com4d.py --scene_guidance; omitted by default so inference_com4d.py uses its default.")
+    ap.add_argument("--dynamic-guidance", "--dynamic_guidance", dest="dynamic_guidance", type=float, default=None, help="Forwarded to inference_com4d.py --dynamic_guidance; omitted by default so inference_com4d.py uses its default.")
     ap.add_argument("--image-size", type=int, default=518)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--dtype", choices=("float16", "float32", "bfloat16"), default="float16")
@@ -453,6 +502,258 @@ def maybe_scipy_tests(a: list[float], b: list[float]) -> dict[str, float]:
     return result
 
 
+
+def frame_number(path: Path) -> int | None:
+    match = None
+    import re
+    match = re.search(r"frame_(\d+)", path.stem)
+    return int(match.group(1)) if match is not None else None
+
+
+def load_humoto_manifest(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    with path.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    return payload if isinstance(payload, dict) else {}
+
+
+def discover_humoto_samples(args: argparse.Namespace, requested: list[str] | None) -> list[str]:
+    prepared_root = args.humoto_prepared_root.expanduser().resolve() if args.humoto_prepared_root else None
+    if args.humoto_mask_mode == "prepared":
+        if prepared_root is None:
+            raise SystemExit("--humoto-mask-mode prepared requires --humoto-prepared-root")
+        input_root = prepared_root / "humoto_input"
+        gt_root = prepared_root / "humoto_gt"
+        names = requested if requested else [path.name for path in sorted(input_root.iterdir()) if path.is_dir()]
+        valid = []
+        for name in names:
+            input_dir = input_root / name
+            gt_dir = gt_root / name
+            if not input_dir.is_dir():
+                print(f"[warn] skipping HUMOTO {name}: missing prepared input dir {input_dir}", flush=True)
+                continue
+            if not gt_dir.is_dir():
+                print(f"[warn] skipping HUMOTO {name}: missing prepared GT dir {gt_dir}", flush=True)
+                continue
+            if not any((input_dir / "frames").glob("frame_*.png")):
+                print(f"[warn] skipping HUMOTO {name}: no prepared frames in {input_dir / 'frames'}", flush=True)
+                continue
+            if not any((input_dir / "masks").glob("frame_*_object_*.png")):
+                print(f"[warn] skipping HUMOTO {name}: no prepared dynamic masks in {input_dir / 'masks'}", flush=True)
+                continue
+            if not any(gt_dir.glob("frame_*.glb")):
+                print(f"[warn] skipping HUMOTO {name}: no prepared GT GLBs in {gt_dir}", flush=True)
+                continue
+            valid.append(name)
+        if not valid:
+            raise RuntimeError(f"No valid prepared HUMOTO samples found under {prepared_root}")
+        return valid
+
+    processed_root = args.humoto_processed_root.expanduser().resolve()
+    manifest = load_humoto_manifest(args.humoto_manifest.expanduser().resolve())
+    render_root = processed_root / args.humoto_render_subdir
+    gt_root = processed_root / args.humoto_gt_glb_subdir
+    if requested:
+        names = requested
+    elif manifest:
+        names = sorted(manifest)
+    else:
+        names = [path.name for path in sorted(render_root.iterdir()) if path.is_dir()]
+    valid = []
+    for name in names:
+        render_dir = render_root / name
+        gt_dir = gt_root / name
+        if not render_dir.is_dir():
+            print(f"[warn] skipping HUMOTO {name}: missing render dir {render_dir}", flush=True)
+            continue
+        if not gt_dir.is_dir():
+            print(f"[warn] skipping HUMOTO {name}: missing GT GLB dir {gt_dir}", flush=True)
+            continue
+        if not any(render_dir.glob("frame_*.png")):
+            print(f"[warn] skipping HUMOTO {name}: no render frames in {render_dir}", flush=True)
+            continue
+        if not any(gt_dir.glob("frame_*.glb")):
+            print(f"[warn] skipping HUMOTO {name}: no GT GLBs in {gt_dir}", flush=True)
+            continue
+        valid.append(name)
+    if not valid:
+        raise RuntimeError(f"No valid HUMOTO samples found under {processed_root}")
+    return valid
+
+
+def link_or_copy_eval(src: Path, dst: Path, mode: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    if mode == "copy":
+        shutil.copy2(src, dst)
+        return
+    try:
+        dst.symlink_to(src.resolve())
+    except OSError as exc:
+        print(f"[warn] Symlink failed ({exc}); copying instead: {dst}", flush=True)
+        shutil.copy2(src, dst)
+
+
+def humoto_frame_pairs(args: argparse.Namespace, sample: str) -> list[tuple[Path, Path, int]]:
+    processed_root = args.humoto_processed_root.expanduser().resolve()
+    render_dir = processed_root / args.humoto_render_subdir / sample
+    gt_dir = processed_root / args.humoto_gt_glb_subdir / sample
+    renders = {frame_number(path): path for path in sorted(render_dir.glob("frame_*.png"))}
+    glbs = {frame_number(path): path for path in sorted(gt_dir.glob("frame_*.glb"))}
+    common = sorted(idx for idx in renders if idx is not None and idx in glbs)
+    if args.humoto_frame_start is not None:
+        common = [idx for idx in common if idx >= args.humoto_frame_start]
+    if args.humoto_frame_end is not None:
+        common = [idx for idx in common if idx <= args.humoto_frame_end]
+    if args.humoto_max_frames and args.humoto_max_frames > 0:
+        common = common[: args.humoto_max_frames]
+    if not common:
+        raise FileNotFoundError(
+            f"No paired HUMOTO render/GT frames for {sample} in {render_dir} and {gt_dir}"
+        )
+    return [(renders[idx], glbs[idx], idx) for idx in common]
+
+
+def foreground_mask_from_render(src: Path, dst: Path, threshold: int) -> None:
+    image = Image.open(src).convert("L")
+    limit = int(threshold)
+    mask = image.point(lambda value: 255 if value < limit else 0, mode="L")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    mask.save(dst)
+
+
+def prepare_humoto_input(args: argparse.Namespace, sample: str, input_dir: Path, gt_dir: Path) -> None:
+    if args.skip_prepare_input and input_dir.is_dir() and gt_dir.is_dir():
+        return
+    if input_dir.exists():
+        shutil.rmtree(input_dir)
+    if gt_dir.exists():
+        shutil.rmtree(gt_dir)
+    (input_dir / "frames").mkdir(parents=True)
+    (input_dir / "masks").mkdir(parents=True)
+    (input_dir / "masks_static").mkdir(parents=True)
+    gt_dir.mkdir(parents=True)
+    pairs = humoto_frame_pairs(args, sample)
+    source_frames = []
+    for out_idx, (render_path, glb_path, source_idx) in enumerate(pairs):
+        link_or_copy_eval(render_path, input_dir / "frames" / f"frame_{out_idx:04d}.png", args.input_mode)
+        foreground_mask_from_render(
+            render_path,
+            input_dir / "masks" / f"frame_{out_idx:04d}_object_000.png",
+            args.humoto_mask_threshold,
+        )
+        link_or_copy_eval(glb_path, gt_dir / f"frame_{out_idx:04d}.glb", args.input_mode)
+        source_frames.append(source_idx)
+    metadata = {
+        "sample": sample,
+        "dataset_kind": "humoto",
+        "source_frames": source_frames,
+        "render_root": str((args.humoto_processed_root / args.humoto_render_subdir / sample).expanduser().resolve()),
+        "gt_glb_root": str((args.humoto_processed_root / args.humoto_gt_glb_subdir / sample).expanduser().resolve()),
+        "mask_source": "non_white_render_foreground",
+        "mask_threshold": int(args.humoto_mask_threshold),
+    }
+    with (input_dir / "humoto_metadata.json").open("w", encoding="utf-8") as handle:
+        json.dump(metadata, handle, indent=2)
+    with (gt_dir / "humoto_metadata.json").open("w", encoding="utf-8") as handle:
+        json.dump(metadata, handle, indent=2)
+    print(f"Prepared HUMOTO {sample}: {len(pairs)} frames -> {input_dir}; GT -> {gt_dir}", flush=True)
+
+
+def copy_prepared_humoto_sample(args: argparse.Namespace, sample: str, input_dir: Path, gt_dir: Path) -> None:
+    if args.skip_prepare_input and input_dir.is_dir() and gt_dir.is_dir():
+        return
+    prepared_root = args.humoto_prepared_root.expanduser().resolve() if args.humoto_prepared_root else None
+    if prepared_root is None:
+        raise SystemExit("--humoto-mask-mode prepared requires --humoto-prepared-root")
+    src_input = prepared_root / "humoto_input" / sample
+    src_gt = prepared_root / "humoto_gt" / sample
+    if not src_input.is_dir():
+        raise FileNotFoundError(f"Missing prepared HUMOTO input dir: {src_input}")
+    if not src_gt.is_dir():
+        raise FileNotFoundError(f"Missing prepared HUMOTO GT dir: {src_gt}")
+    if input_dir.exists():
+        shutil.rmtree(input_dir)
+    if gt_dir.exists():
+        shutil.rmtree(gt_dir)
+    for subdir in ("frames", "masks", "masks_static"):
+        source = src_input / subdir
+        target = input_dir / subdir
+        if not source.is_dir():
+            raise FileNotFoundError(f"Missing prepared HUMOTO {subdir} dir: {source}")
+        for src in sorted(source.glob("*.png")):
+            link_or_copy_eval(src, target / src.name, args.input_mode)
+    for meta in sorted(src_input.glob("*.json")):
+        link_or_copy_eval(meta, input_dir / meta.name, args.input_mode)
+    gt_dir.mkdir(parents=True, exist_ok=True)
+    for src in sorted(src_gt.glob("frame_*.glb")):
+        link_or_copy_eval(src, gt_dir / src.name, args.input_mode)
+    for meta in sorted(src_gt.glob("*.json")):
+        link_or_copy_eval(meta, gt_dir / meta.name, args.input_mode)
+    print(f"Prepared HUMOTO {sample} from {prepared_root}: {input_dir}; GT -> {gt_dir}", flush=True)
+
+
+def render_split_humoto_sample(args: argparse.Namespace, sample: str, eval_root: Path) -> None:
+    work_root = eval_root / "_humoto_split_work"
+    if work_root.exists():
+        shutil.rmtree(work_root)
+    cmd = [
+        sys.executable,
+        RENDER_HUMOTO_SPLIT_MASKS,
+        "--input-root",
+        eval_root,
+        "--output-root",
+        work_root,
+        "--yaml-root",
+        args.humoto_yaml_root.expanduser().resolve(),
+        "--sample",
+        sample,
+        "--dynamic-groups",
+        args.humoto_dynamic_groups,
+        "--static-groups",
+        args.humoto_static_groups,
+        "--mode",
+        args.input_mode,
+        "--overwrite",
+    ]
+    run(cmd, dry_run=args.dry_run)
+    if args.dry_run:
+        return
+    src_input = work_root / "humoto_input" / sample
+    src_gt = work_root / "humoto_gt" / sample
+    dst_input = eval_root / "humoto_input" / sample
+    dst_gt = eval_root / "humoto_gt" / sample
+    if dst_input.exists():
+        shutil.rmtree(dst_input)
+    if dst_gt.exists():
+        shutil.rmtree(dst_gt)
+    shutil.move(str(src_input), str(dst_input))
+    shutil.move(str(src_gt), str(dst_gt))
+    shutil.rmtree(work_root, ignore_errors=True)
+
+
+def prepare_humoto_eval_input(args: argparse.Namespace, sample: str, input_dir: Path, gt_dir: Path, eval_root: Path) -> None:
+    if args.humoto_mask_mode == "prepared":
+        copy_prepared_humoto_sample(args, sample, input_dir, gt_dir)
+        return
+    prepare_humoto_input(args, sample, input_dir, gt_dir)
+    if args.humoto_mask_mode == "split":
+        render_split_humoto_sample(args, sample, eval_root)
+
+
+def sample_raw_dir_for(args: argparse.Namespace, dataset_root: Path, eval_root: Path, sample: str) -> Path:
+    if args.dataset_kind == "humoto":
+        return eval_root / "humoto_gt" / sample
+    return dataset_root / "gt_raw" / sample
+
+
+def sample_input_dir_for(args: argparse.Namespace, dataset_root: Path, eval_root: Path, sample: str) -> Path:
+    if args.dataset_kind == "humoto":
+        return eval_root / "humoto_input" / sample
+    return dataset_root / "inference_input" / sample
+
 def discover_samples(dataset_root: Path, sample_glob: str, requested: list[str] | None) -> list[str]:
     if requested:
         names = requested
@@ -460,12 +761,25 @@ def discover_samples(dataset_root: Path, sample_glob: str, requested: list[str] 
         raw_root = dataset_root / "gt_raw"
         names = [path.name for path in sorted(raw_root.glob(sample_glob)) if path.is_dir()]
     valid = []
+    missing_requested = []
     for name in names:
         raw_dir = dataset_root / "gt_raw" / name
         if (raw_dir / "physics_metadata.json").is_file():
             valid.append(name)
         else:
-            print(f"[warn] skipping {name}: missing {raw_dir / 'physics_metadata.json'}", flush=True)
+            message = f"{name}: missing {raw_dir / 'physics_metadata.json'}"
+            if requested:
+                missing_requested.append(message)
+            else:
+                print(f"[warn] skipping {message}", flush=True)
+    if missing_requested:
+        sample_list = "\n  ".join(missing_requested)
+        raise RuntimeError(
+            "Requested sample(s) are not valid for this --dataset-root:\n"
+            f"  {sample_list}\n"
+            "Use the dataset root that contains each sample under gt_raw/, or run separate "
+            "commands for samples split across dataset roots."
+        )
     if not valid:
         raise RuntimeError(f"No valid samples found under {dataset_root / 'gt_raw'}")
     return valid
@@ -554,20 +868,44 @@ def model_path_for_log(transformer: Path | None) -> str:
     return str(transformer) if transformer is not None else ""
 
 
-def dynamic_part_count(input_dir: Path) -> int:
-    mask_dir = input_dir / "masks"
+def mask_has_foreground(path: Path) -> bool:
+    try:
+        return Image.open(path).convert("L").getbbox() is not None
+    except Exception:
+        return True
+
+
+def part_count(mask_dir: Path, default: int, *, require_foreground: bool = False) -> int:
     if not mask_dir.is_dir():
-        return 2
-    first_frame_masks = sorted(mask_dir.glob("frame_0000_object_*.png"))
-    if first_frame_masks:
-        return len(first_frame_masks)
-    object_ids = set()
-    for path in mask_dir.glob("frame_*_object_*.png"):
+        return default
+    object_paths: dict[str, list[Path]] = {}
+    for path in sorted(mask_dir.glob("frame_*_object_*.png")):
         try:
-            object_ids.add(path.stem.rsplit("_object_", 1)[1])
+            object_id = path.stem.rsplit("_object_", 1)[1]
         except IndexError:
-            pass
-    return len(object_ids) if object_ids else 2
+            continue
+        object_paths.setdefault(object_id, []).append(path)
+    if require_foreground:
+        object_paths = {
+            object_id: paths
+            for object_id, paths in object_paths.items()
+            if any(mask_has_foreground(path) for path in paths)
+        }
+    return len(object_paths) if object_paths else default
+
+
+def dynamic_part_count(args: argparse.Namespace, input_dir: Path) -> int:
+    if args.dynamic_num_parts is not None:
+        return max(0, int(args.dynamic_num_parts))
+    return part_count(input_dir / "masks", 2)
+
+
+def scene_part_count(args: argparse.Namespace, input_dir: Path) -> int:
+    if args.scene_num_parts is not None:
+        return max(0, int(args.scene_num_parts))
+    if args.dataset_kind == "humoto":
+        return part_count(input_dir / "masks_static", 0, require_foreground=True)
+    return 0
 
 
 def run_inference(
@@ -641,9 +979,9 @@ def run_inference(
         "--frame_stride",
         1,
         "--scene_num_parts",
-        0,
+        scene_part_count(args, input_dir),
         "--dynamic_num_parts",
-        dynamic_part_count(input_dir),
+        dynamic_part_count(args, input_dir),
         "--dynamic_ar_block_size",
         args.dynamic_ar_block_size,
         "--dynamic_max_memory_frames",
@@ -666,6 +1004,10 @@ def run_inference(
         cmd.extend(["--scene_mix_cutoff", args.scene_mix_cutoff])
     if args.dynamic_mix_cutoff is not None:
         cmd.extend(["--dynamic_mix_cutoff", args.dynamic_mix_cutoff])
+    if args.scene_guidance is not None:
+        cmd.extend(["--scene_guidance", args.scene_guidance])
+    if args.dynamic_guidance is not None:
+        cmd.extend(["--dynamic_guidance", args.dynamic_guidance])
     if args.unified_inference_schedule:
         cmd.append("--unified_inference_schedule")
     if args.unified_steps is not None:
@@ -887,7 +1229,14 @@ def evaluate_run(args: argparse.Namespace, sample: str, model_tag: str, pred_dir
             except subprocess.TimeoutExpired:
                 reason = f"reconstruction evaluator exceeded {args.reconstruction_timeout_seconds:.1f} seconds"
                 write_skipped_reconstruction_metrics(recon_dir, pred_dir, raw_dir, args, glb_stats, reason)
-    if args.force_metrics or not args.skip_existing_metrics or args.force or physics_metrics_stale(physics_json):
+    if args.dataset_kind == "humoto":
+        if args.force_metrics or not args.skip_existing_metrics or args.force or physics_metrics_stale(physics_json):
+            reason = "physics metrics are not defined for HUMOTO reconstruction-only evaluation"
+            if args.dry_run:
+                print(f"[dry-run] would skip physics metrics for HUMOTO {pred_dir}: {reason}", flush=True)
+            else:
+                write_skipped_physics_metrics(physics_dir, pred_dir, raw_dir / "physics_metadata.json", args, glb_stats, reason)
+    elif args.force_metrics or not args.skip_existing_metrics or args.force or physics_metrics_stale(physics_json):
         if skip_reason is not None:
             if args.dry_run:
                 print(f"[dry-run] would skip physics metrics for {pred_dir}: {skip_reason}", flush=True)
@@ -1074,8 +1423,8 @@ def existing_metric_row(args: argparse.Namespace, sample: str, model_tag: str, t
         "animation_fixed_regenerated_gif": str(Path(pred_dir) / "animation_fixed_regenerated.gif") if pred_dir else "",
         "animation_diagnostic_gif": str(Path(pred_dir) / "animation_diagnostic.gif") if pred_dir else "",
         "animation_gt_overlay_gif": str(Path(pred_dir) / "animation_gt_overlay.gif") if pred_dir else "",
-        "raw_dir": str(dataset_root / "gt_raw" / sample),
-        "input_dir": str(dataset_root / "inference_input" / sample),
+        "raw_dir": str(sample_raw_dir_for(args, dataset_root, eval_root, sample)),
+        "input_dir": str(sample_input_dir_for(args, dataset_root, eval_root, sample)),
     }
     row.update(recon_summary)
     row.update(physics_summary)
@@ -1121,8 +1470,8 @@ def run_one_job(
     eval_root: Path,
     gpu_id: str | None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    raw_dir = dataset_root / "gt_raw" / sample
-    input_dir = dataset_root / "inference_input" / sample
+    raw_dir = sample_raw_dir_for(args, dataset_root, eval_root, sample)
+    input_dir = sample_input_dir_for(args, dataset_root, eval_root, sample)
     pred_dir = run_inference(args, model_tag, transformer, sample, input_dir, eval_root / "predictions", gpu_id=gpu_id)
     if args.only_inference:
         row = {
@@ -1697,7 +2046,12 @@ def main() -> None:
     predictions_dir.mkdir(parents=True, exist_ok=True)
     metrics_dir.mkdir(parents=True, exist_ok=True)
 
-    samples = discover_samples(dataset_root, args.sample_glob, args.sample)
+    if args.dataset_kind == "humoto":
+        samples = discover_humoto_samples(args, args.sample)
+        args.recon_skip_object_level = True
+        args.render_diagnostic_gifs = False
+    else:
+        samples = discover_samples(dataset_root, args.sample_glob, args.sample)
     if args.frames_dir is not None:
         args.frames_dir = args.frames_dir.expanduser().resolve()
         if len(samples) != 1:
@@ -1758,15 +2112,18 @@ def main() -> None:
                 per_frame_rows.extend(per_frame)
     else:
         for sample in samples:
-            raw_dir = dataset_root / "gt_raw" / sample
-            input_dir = dataset_root / "inference_input" / sample
-            prepare_input(args, sample, raw_dir, input_dir)
+            raw_dir = sample_raw_dir_for(args, dataset_root, eval_root, sample)
+            input_dir = sample_input_dir_for(args, dataset_root, eval_root, sample)
+            if args.dataset_kind == "humoto":
+                prepare_humoto_eval_input(args, sample, input_dir, raw_dir, eval_root)
+            else:
+                prepare_input(args, sample, raw_dir, input_dir)
 
         jobs = []
         gpu_ids = [gpu.strip() for gpu in args.gpu_ids.split(",") if gpu.strip()] if args.gpu_ids else []
         for sample in samples:
-            current_raw_dir = dataset_root / "gt_raw" / sample
-            current_input_dir = dataset_root / "inference_input" / sample
+            current_raw_dir = sample_raw_dir_for(args, dataset_root, eval_root, sample)
+            current_input_dir = sample_input_dir_for(args, dataset_root, eval_root, sample)
             for model_idx, (model_tag, transformer) in enumerate(models):
                 existing = None if args.force else existing_metric_row(args, sample, model_tag, transformer, dataset_root, eval_root)
                 if existing is not None and (args.skip_existing_metrics or args.reuse_predictions) and not args.force_metrics:

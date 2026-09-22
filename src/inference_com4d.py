@@ -500,7 +500,7 @@ def main():
     parser.add_argument(
         "--first_frame_index",
         type=int,
-        default=None,
+        default=0,
         help="Index of the first frame of the scene/video",
     )
     parser.add_argument(
@@ -614,6 +614,16 @@ def main():
         "--object_only_condition",
         action="store_true",
         help="Use masked moving object for dynamic conditioning",
+    )
+    parser.add_argument(
+        "--strict_static_mask_condition",
+        action="store_true",
+        help="Diagnostic: condition static scene latents only on selected static object masks, not full-frame embeds.",
+    )
+    parser.add_argument(
+        "--strict_dynamic_spatial_condition",
+        action="store_true",
+        help="Diagnostic: mask selected static objects out of the dynamic-stage spatial/full-frame condition.",
     )
     parser.add_argument(
         "--dynamic_ar_block_size",
@@ -937,7 +947,10 @@ def main():
             "scene_num_parts": "scene_num_parts",
             "dynamic_num_parts": "dynamic_num_parts",
             "dynamic_ar_block_size": "dynamic_ar_block_size",
+            "scene_block_size": "scene_block_size",
             "scene_ar_block_size": "scene_block_size",
+            "scene_guidance": "scene_guidance",
+            "dynamic_guidance": "dynamic_guidance",
             "scene_mix_cutoff": "scene_mix_cutoff",
             "dynamic_mix_cutoff": "dynamic_mix_cutoff",
             "dynamic_max_memory_frames": "dynamic_max_memory_frames",
@@ -993,6 +1006,8 @@ def main():
     parser.set_defaults(**config_defaults)
     args = parser.parse_args()
 
+    if args.first_frame_index is None:
+        args.first_frame_index = 0
     if args.frame_stride <= 0:
         parser.error("--frame_stride must be a positive integer")
     if args.image_size <= 0:
@@ -1238,6 +1253,7 @@ def main():
         masks=masks_for_pipeline,
         masks_static=masks_static_for_pipeline,
         all_masks=masks,
+        all_static_masks=masks_static,
         amodal_masks=masks_amodal_for_pipeline,
         num_tokens=args.num_tokens,
         scene_inference_steps=args.scene_steps,
@@ -1270,6 +1286,8 @@ def main():
         image_size=args.image_size,
         mesh_dense_depth=args.mesh_dense_depth,
         mesh_hierarchical_depth=args.mesh_hierarchical_depth,
+        strict_static_mask_condition=args.strict_static_mask_condition,
+        strict_dynamic_spatial_condition=args.strict_dynamic_spatial_condition,
     )
     scene_dir = export_dir / "scene"
     dynamic_dir = export_dir / "dynamic"

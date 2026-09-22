@@ -22,6 +22,8 @@ available, it can still create a simple fallback scene with ball_0 and ball_1.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import colorsys
 import json
 import math
 import random
@@ -131,8 +133,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ball-1-look", choices=sorted(LOOK_COLORS), default="blue")
     parser.add_argument("--ball-0-color", type=float, nargs=4)
     parser.add_argument("--ball-1-color", type=float, nargs=4)
+    parser.add_argument("--rigid-look", choices=sorted(LOOK_COLORS), default="green")
+    parser.add_argument("--rigid-color", type=float, nargs=4)
     parser.add_argument("--floor-look", choices=sorted(FLOOR_COLORS), default="gray")
     parser.add_argument("--floor-color", type=float, nargs=4)
+    parser.add_argument("--vary-static-colors", action="store_true", help="Use a stable, contrasting static palette per sequence.")
+    parser.add_argument("--diverse-colors", action="store_true", help="Use reproducible continuous colors for rigid and static objects.")
     parser.add_argument("--world-color", type=float, nargs=3, default=[0.78, 0.78, 0.78])
     parser.add_argument("--material-roughness", type=float, default=0.45)
     parser.add_argument("--light-seed", type=int)
@@ -390,6 +396,14 @@ def replace_materials(obj: bpy.types.Object, material: bpy.types.Material) -> No
     obj.data.materials.append(material)
 
 
+def mesh_has_materials(obj: bpy.types.Object) -> bool:
+    return hasattr(obj.data, "materials") and any(material is not None for material in obj.data.materials)
+
+
+def should_override_mesh_material(spec: dict, args: argparse.Namespace) -> bool:
+    return isinstance(spec.get("color"), list) or args.rigid_color is not None
+
+
 def render_material_masks(
     scene: bpy.types.Scene,
     objects: dict[str, bpy.types.Object],
@@ -523,7 +537,57 @@ def frame_state_map(frame: dict) -> dict:
     return objects if isinstance(objects, dict) else frame
 
 
-def object_material(name: str, args: argparse.Namespace) -> bpy.types.Material:
+STATIC_PALETTES = (
+    {"floor": (0.82, 0.82, 0.78, 1.0), "table": (0.28, 0.47, 0.66, 1.0), "wall": (0.40, 0.48, 0.62, 1.0), "occluder_box": (0.65, 0.37, 0.27, 1.0)},
+    {"floor": (0.78, 0.82, 0.86, 1.0), "table": (0.65, 0.43, 0.27, 1.0), "wall": (0.58, 0.39, 0.32, 1.0), "occluder_box": (0.28, 0.48, 0.44, 1.0)},
+    {"floor": (0.83, 0.78, 0.71, 1.0), "table": (0.30, 0.53, 0.42, 1.0), "wall": (0.36, 0.43, 0.62, 1.0), "occluder_box": (0.55, 0.32, 0.50, 1.0)},
+)
+
+
+def static_palette(args: argparse.Namespace) -> dict[str, tuple[float, float, float, float]]:
+    sequence = Path(args.base_dir).name.encode("utf-8")
+    index = int.from_bytes(hashlib.sha256(sequence).digest()[:4], "big") % len(STATIC_PALETTES)
+    return STATIC_PALETTES[index]
+
+
+def diverse_colors(args: argparse.Namespace) -> dict[str, tuple[float, float, float, float]]:
+    """Stable per-sequence colors sampled continuously, with visible table/floor contrast."""
+    sequence = Path(args.base_dir).name.encode("utf-8")
+    seed = int.from_bytes(hashlib.sha256(sequence).digest()[:8], "big")
+    rng = random.Random(seed)
+    floor_value = rng.uniform(0.72, 0.88)
+    floor_tint = rng.uniform(-0.045, 0.045)
+    floor = (floor_value + floor_tint, floor_value, floor_value - floor_tint, 1.0)
+    table_hue = rng.random()
+    rigid_hue = (table_hue + rng.uniform(0.20, 0.80)) % 1.0
+    ramp_hue = rng.random()
+    cylinder_hue = (ramp_hue + rng.uniform(0.20, 0.80)) % 1.0
+
+    def hsv(hue: float, saturation: float, value: float) -> tuple[float, float, float, float]:
+        return (*colorsys.hsv_to_rgb(hue, saturation, value), 1.0)
+
+    return {
+        "floor": floor,
+        "table": hsv(table_hue, rng.uniform(0.40, 0.75), rng.uniform(0.40, 0.68)),
+        "rigid": hsv(rigid_hue, rng.uniform(0.55, 0.90), rng.uniform(0.60, 0.90)),
+        "ramp": hsv(ramp_hue, rng.uniform(0.40, 0.75), rng.uniform(0.42, 0.72)),
+        "cylinder": hsv(cylinder_hue, rng.uniform(0.55, 0.90), rng.uniform(0.60, 0.90)),
+        "ball_0": hsv((table_hue + rng.uniform(0.20, 0.80)) % 1.0, rng.uniform(0.55, 0.90), rng.uniform(0.60, 0.90)),
+        "ball_1": hsv((table_hue + rng.uniform(0.20, 0.80)) % 1.0, rng.uniform(0.55, 0.90), rng.uniform(0.60, 0.90)),
+        "wall": hsv(rng.random(), rng.uniform(0.28, 0.58), rng.uniform(0.38, 0.67)),
+        "occluder_box": hsv(rng.random(), rng.uniform(0.38, 0.70), rng.uniform(0.35, 0.64)),
+    }
+
+
+def object_material(name: str, args: argparse.Namespace, spec: dict | None = None) -> bpy.types.Material:
+    if args.diverse_colors and (name.startswith(("rigid_", "cylinder_")) or name in {"ball_0", "ball_1", "table", "ramp", "wall", "occluder_box"}):
+        role = "rigid" if name.startswith("rigid_") else "cylinder" if name.startswith("cylinder_") else name
+        return get_or_create_material(f"{name}_material", diverse_colors(args)[role], args.material_roughness)
+    if spec and isinstance(spec.get("color"), list):
+        color = tuple(float(value) for value in spec["color"][:4])
+        return get_or_create_material(f"{name}_material", color, args.material_roughness)
+    if args.vary_static_colors and name in {"table", "wall", "occluder_box"}:
+        return get_or_create_material(f"{name}_material", static_palette(args)[name], args.material_roughness)
     if name == "ball_0":
         color = material_color(args.ball_0_look, args.ball_0_color)
     elif name == "ball_1":
@@ -532,6 +596,10 @@ def object_material(name: str, args: argparse.Namespace) -> bpy.types.Material:
         color = (0.48, 0.48, 0.48, 1.0)
     elif name == "occluder_box":
         color = (0.35, 0.35, 0.35, 1.0)
+    elif name.startswith(("rigid_", "cylinder_", "asset_")):
+        color = material_color(args.rigid_look, args.rigid_color)
+    elif name in {"table", "ramp"} or name.startswith(("support_", "static_")):
+        color = floor_color(args.floor_look, args.floor_color)
     else:
         color = LOOK_COLORS.get("green", (0.1, 0.75, 0.25, 1.0))
     return get_or_create_material(f"{name}_material", color, args.material_roughness)
@@ -553,6 +621,144 @@ def ensure_box_object(name: str, spec: dict) -> bpy.types.Object:
     obj.select_set(True)
     bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
     obj.select_set(False)
+    return obj
+
+
+
+def ensure_cylinder_object(name: str, spec: dict) -> bpy.types.Object:
+    obj = bpy.data.objects.get(name)
+    radius = float(spec.get("radius", 0.20))
+    depth = float(spec.get("height", spec.get("length", 0.40)))
+    if obj is None:
+        bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=radius, depth=depth, location=spec.get("position", [0.0, 0.0, 0.5]))
+        obj = bpy.context.object
+        obj.name = name
+    else:
+        obj.dimensions = (2.0 * radius, 2.0 * radius, depth)
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        obj.select_set(False)
+    return obj
+
+
+def box_mesh_vertices_faces(center, size):
+    cx, cy, cz = (float(v) for v in center)
+    sx, sy, sz = (0.5 * float(v) for v in size)
+    vertices = [
+        [cx - sx, cy - sy, cz - sz], [cx + sx, cy - sy, cz - sz],
+        [cx + sx, cy + sy, cz - sz], [cx - sx, cy + sy, cz - sz],
+        [cx - sx, cy - sy, cz + sz], [cx + sx, cy - sy, cz + sz],
+        [cx + sx, cy + sy, cz + sz], [cx - sx, cy + sy, cz + sz],
+    ]
+    faces = [
+        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+        [0, 4, 5], [0, 5, 1], [1, 5, 6], [1, 6, 2],
+        [2, 6, 7], [2, 7, 3], [3, 7, 4], [3, 4, 0],
+    ]
+    return vertices, faces
+
+
+def combine_mesh_parts(parts):
+    vertices = []
+    faces = []
+    for part_vertices, part_faces in parts:
+        offset = len(vertices)
+        vertices.extend(part_vertices)
+        faces.extend([[a + offset, b + offset, c + offset] for a, b, c in part_faces])
+    return vertices, faces
+
+
+def ramp_mesh_vertices_faces(size):
+    length, width, height = (float(v) for v in size)
+    lx = 0.5 * length
+    wy = 0.5 * width
+    vertices = [
+        [-lx, -wy, 0.0], [lx, -wy, 0.0], [lx, -wy, height],
+        [-lx, wy, 0.0], [lx, wy, 0.0], [lx, wy, height],
+    ]
+    faces = [[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4], [0, 3, 5], [0, 5, 2], [0, 2, 1], [3, 4, 5]]
+    return vertices, faces
+
+
+def table_mesh_vertices_faces(spec):
+    top_size = spec.get("size", [1.6, 0.9, 0.10])
+    top_height = float(spec.get("top_height", 0.58))
+    top_thickness = float(spec.get("top_thickness", top_size[2] if len(top_size) > 2 else 0.10))
+    leg_radius = float(spec.get("leg_radius", 0.045))
+    leg_count = int(spec.get("leg_count", 4))
+    parts = [box_mesh_vertices_faces([0.0, 0.0, top_height + 0.5 * top_thickness], [top_size[0], top_size[1], top_thickness])]
+    leg_size = [2.0 * leg_radius, 2.0 * leg_radius, top_height]
+    if leg_count == 1:
+        leg_centers = [[0.0, 0.0, 0.5 * top_height]]
+    else:
+        inset_x = max(0.0, 0.5 * float(top_size[0]) - 2.5 * leg_radius)
+        inset_y = max(0.0, 0.5 * float(top_size[1]) - 2.5 * leg_radius)
+        leg_centers = [[sx * inset_x, sy * inset_y, 0.5 * top_height] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)]
+    parts.extend(box_mesh_vertices_faces(center, leg_size) for center in leg_centers)
+    return combine_mesh_parts(parts)
+
+
+def ensure_mesh_from_vertices(name: str, vertices, faces, location) -> bpy.types.Object:
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        mesh = bpy.data.meshes.new(f"{name}_mesh")
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+    else:
+        mesh = obj.data
+        mesh.clear_geometry()
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+    obj.location = tuple(float(value) for value in location)
+    return obj
+
+
+def ensure_triangular_ramp_object(name: str, spec: dict) -> bpy.types.Object:
+    vertices, faces = ramp_mesh_vertices_faces(spec.get("size", [1.5, 0.8, 0.35]))
+    return ensure_mesh_from_vertices(name, vertices, faces, spec.get("position", [0.0, 0.0, 0.0]))
+
+
+def ensure_table_object(name: str, spec: dict) -> bpy.types.Object:
+    vertices, faces = table_mesh_vertices_faces(spec)
+    return ensure_mesh_from_vertices(name, vertices, faces, spec.get("position", [0.0, 0.0, 0.0]))
+
+
+def ensure_mesh_object(name: str, spec: dict) -> bpy.types.Object:
+    obj = bpy.data.objects.get(name)
+    mesh_path = spec.get("mesh_path") or spec.get("render_mesh_path")
+    if obj is None and mesh_path:
+        path = Path(mesh_path).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"Mesh asset for {name} not found: {path}")
+        if path.suffix.lower() == ".obj":
+            if hasattr(bpy.ops, "wm") and hasattr(bpy.ops.wm, "obj_import"):
+                bpy.ops.wm.obj_import(filepath=str(path))
+            else:
+                bpy.ops.import_scene.obj(filepath=str(path))
+        else:
+            bpy.ops.import_scene.gltf(filepath=str(path))
+        imported = [item for item in bpy.context.selected_objects if item.type == "MESH"]
+        if not imported:
+            raise RuntimeError(f"No mesh objects imported from {path}")
+        obj = imported[0]
+        for extra in imported[1:]:
+            extra.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        if len(imported) > 1:
+            bpy.ops.object.join()
+            obj = bpy.context.object
+        obj.name = name
+    if obj is None:
+        return ensure_box_object(name, spec)
+    scale = spec.get("mesh_scale", spec.get("scale"))
+    if scale is not None:
+        if isinstance(scale, (int, float)):
+            obj.scale = (float(scale), float(scale), float(scale))
+        else:
+            obj.scale = tuple(float(value) for value in scale[:3])
     return obj
 
 
@@ -578,11 +784,28 @@ def ensure_render_objects(data: dict, args: argparse.Namespace, create_missing: 
             else:
                 set_object_radius(obj, radius)
             obj.data.materials.clear()
-            obj.data.materials.append(object_material(name, args))
+            obj.data.materials.append(object_material(name, args, spec))
         elif object_type in {"box", "cube", "cuboid"}:
             obj = ensure_box_object(name, spec)
             obj.data.materials.clear()
-            obj.data.materials.append(object_material(name, args))
+            obj.data.materials.append(object_material(name, args, spec))
+        elif object_type == "cylinder":
+            obj = ensure_cylinder_object(name, spec)
+            obj.data.materials.clear()
+            obj.data.materials.append(object_material(name, args, spec))
+        elif object_type in {"triangular_ramp", "ramp"}:
+            obj = ensure_triangular_ramp_object(name, spec)
+            obj.data.materials.clear()
+            obj.data.materials.append(object_material(name, args, spec))
+        elif object_type == "table":
+            obj = ensure_table_object(name, spec)
+            obj.data.materials.clear()
+            obj.data.materials.append(object_material(name, args, spec))
+        elif object_type in {"mesh", "asset"}:
+            obj = ensure_mesh_object(name, spec)
+            if should_override_mesh_material(spec, args) or not mesh_has_materials(obj):
+                obj.data.materials.clear()
+                obj.data.materials.append(object_material(name, args, spec))
         else:
             obj = bpy.data.objects.get(name)
             if obj is None:
@@ -625,7 +848,9 @@ def configure_floor_material(args: argparse.Namespace) -> None:
     floor.data.materials.append(
         get_or_create_material(
             "floor_material",
-            floor_color(args.floor_look, args.floor_color),
+            (diverse_colors(args)["floor"] if args.diverse_colors else
+             static_palette(args)["floor"] if args.vary_static_colors and args.floor_color is None
+             else floor_color(args.floor_look, args.floor_color)),
             args.material_roughness,
         )
     )
@@ -874,6 +1099,11 @@ def main() -> None:
         configure_cycles(args.device, args.samples)
     else:
         scene.render.engine = "BLENDER_EEVEE"
+        if hasattr(scene, "eevee"):
+            scene.eevee.taa_render_samples = max(1, int(args.samples))
+            scene.eevee.use_gtao = True
+            scene.eevee.gtao_distance = 3.0
+            scene.eevee.gtao_factor = 1.2
 
     for pass_index, name in enumerate(mask_names, start=1):
         if name in objects:

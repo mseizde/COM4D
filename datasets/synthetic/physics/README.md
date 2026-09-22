@@ -2,7 +2,7 @@
 
 Use `generate_physics_dataset.py` as the main entrypoint. It runs PyBullet metadata generation, Blender RGB rendering, and COM4D preprocessing for the supported physics scenarios.
 
-Supported scenario labels include `two_ball_collision`, `ball_drop`, `rolling_occluder`, and `wall_impact`. The `two_ball_collision` name is kept as a scenario label because it describes that specific case.
+Supported scenario labels include `two_ball_collision`, `ball_drop`, `rolling_occluder`, `wall_impact`, `cuboid_drop`, `cuboid_tip`, `cube_slide`, `table_edge_fall`, `stacked_cuboids`, `rigid_push`, and `cylinder_ramp`. The `two_ball_collision` name is kept as a scenario label because it describes that specific case.
 
 ## Generate Dataset
 
@@ -31,7 +31,8 @@ micromamba run -n com4d python datasets/synthetic/physics/generate_physics_datas
 - `generate_physics_metadata.py`: PyBullet trajectory and collision metadata.
 - `simulate_physics_scenario.py`: scenario definitions and simulation.
 - `render_physics_outputs.py`: Blender rendering for a raw sample.
-- `preprocess_physics_outputs.py`: convert raw samples into COM4D training JSON and `points.npy`.
+- `preprocess_physics_outputs.py`: convert raw samples into COM4D training JSON and `points.npy`; supports spheres, boxes, cylinders, mesh render assets with proxy geometry, and arbitrary non-dynamic support parts when `--include-static-parts` is used.
+- `build_asset_physics_spec.py`: create mesh-render/proxy-collision object specs from HUMOTO/Objaverse/3D-FRONT GLBs, including HUMOTO weight-to-mass metadata when available.
 - `physics_scene.blend`: Blender scene template.
 
 ## Output Used By Training

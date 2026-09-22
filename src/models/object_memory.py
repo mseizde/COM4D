@@ -1,4 +1,16 @@
-"""Persistent canonical object memory for COM4D frame-major latents."""
+"""Persistent canonical object memory for COM4D frame-major latents.
+
+Pose tensors consumed by this module are expected to use COM4D's normalized
+training convention:
+  - right-handed world frame, meters, +Z up
+  - object translation is the object local origin in world coordinates
+  - object local origin is center of mass for physics data, or a documented
+    asset/geometric origin for non-physics data
+  - rotation is XYZW object-to-world quaternion
+  - scale is uniform canonical-object-to-world scale
+
+Datasets with another convention should convert pose fields before training.
+"""
 
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -10,16 +22,30 @@ from torch import nn
 
 @dataclass
 class ObjectPose:
-    """Rigid object-to-world pose; rotation is quaternion (x, y, z, w)."""
+    """Object-to-world similarity pose in the normalized training convention.
+
+    Transform semantics:
+        world_point = R_object_to_world * (scale * canonical_point) + translation
+
+    ``translation`` is the world-space object local origin, ``rotation`` is an
+    XYZW object-to-world quaternion, and ``scale`` is a uniform canonical-size to
+    world-size ratio when present.
+    """
 
     translation: torch.Tensor
     rotation: torch.Tensor
+    scale: Optional[torch.Tensor] = None
 
     def normalized(self, eps: float = 1e-8) -> "ObjectPose":
         if self.translation.shape[-1] != 3 or self.rotation.shape[-1] != 4:
             raise ValueError("pose shapes must be [..., 3] translation and [..., 4] rotation")
         rotation = self.rotation / self.rotation.norm(dim=-1, keepdim=True).clamp_min(eps)
-        return ObjectPose(self.translation, rotation)
+        scale = self.scale
+        if scale is not None:
+            if scale.shape[-1] != 1:
+                raise ValueError("scale shape must be [..., 1]")
+            scale = scale.clamp_min(eps)
+        return ObjectPose(self.translation, rotation, scale)
 
     def rotation_matrix(self) -> torch.Tensor:
         x, y, z, w = self.normalized().rotation.unbind(-1)
@@ -31,31 +57,42 @@ class ObjectPose:
         return torch.stack(values, -1).reshape(self.rotation.shape[:-1] + (3, 3))
 
     def canonical_to_world(self, points: torch.Tensor) -> torch.Tensor:
-        return points @ self.rotation_matrix().transpose(-1, -2) + self.translation.unsqueeze(-2)
+        pose = self.normalized()
+        scaled = points if pose.scale is None else points * pose.scale.unsqueeze(-2)
+        return scaled @ pose.rotation_matrix().transpose(-1, -2) + pose.translation.unsqueeze(-2)
 
     def world_to_canonical(self, points: torch.Tensor) -> torch.Tensor:
-        return (points - self.translation.unsqueeze(-2)) @ self.rotation_matrix()
+        pose = self.normalized()
+        canonical = (points - pose.translation.unsqueeze(-2)) @ pose.rotation_matrix()
+        return canonical if pose.scale is None else canonical / pose.scale.unsqueeze(-2)
 
 
 class ObjectPosePredictionHead(nn.Module):
-    """Predict object-to-world translation and normalized XYZW quaternion."""
+    """Predict object-to-world translation, XYZW quaternion, and optional scale."""
 
-    def __init__(self, channels: int, hidden_channels: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        channels: int,
+        hidden_channels: Optional[int] = None,
+        predict_scale: bool = False,
+    ) -> None:
         super().__init__()
+        self.predict_scale = bool(predict_scale)
         hidden_channels = hidden_channels or channels
         self.net = nn.Sequential(
             nn.LayerNorm(channels),
             nn.Linear(channels, hidden_channels),
             nn.SiLU(),
-            nn.Linear(hidden_channels, 7),
+            nn.Linear(hidden_channels, 8 if self.predict_scale else 7),
         )
 
     def forward(self, tokens: torch.Tensor) -> ObjectPose:
         prediction = self.net(tokens.float().mean(dim=-2))
         translation = prediction[..., :3]
-        quaternion = prediction[..., 3:]
+        quaternion = prediction[..., 3:7]
         quaternion = quaternion / quaternion.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-        return ObjectPose(translation=translation, rotation=quaternion)
+        scale = torch.nn.functional.softplus(prediction[..., 7:8]) + 1e-4 if self.predict_scale else None
+        return ObjectPose(translation=translation, rotation=quaternion, scale=scale)
 
 
 @dataclass
@@ -171,14 +208,22 @@ def canonical_tokens_from_context(
 
 
 def relative_object_pose(translation: torch.Tensor, rotation: torch.Tensor,
-                         reference_indices: torch.Tensor) -> torch.Tensor:
-    """Return reference-local translation and XYZW rotation as [B,T,O,7]."""
+                         reference_indices: torch.Tensor,
+                         scale: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Return observation-reference-local pose as [B,T,O,7/8].
+
+    Inputs must already be in COM4D's normalized training convention. The
+    returned pose is relative to the selected reliable observed frame for each
+    object, not a universal semantic canonical object frame.
+    """
     if translation.ndim != 4 or translation.shape[-1] != 3:
         raise ValueError("translation must have shape [B,T,O,3]")
     if rotation.shape != translation.shape[:-1] + (4,):
         raise ValueError("rotation must have shape [B,T,O,4]")
     if reference_indices.shape != (translation.shape[0], translation.shape[2]):
         raise ValueError("reference_indices must have shape [B,O]")
+    if scale is not None and scale.shape != translation.shape[:-1] + (1,):
+        raise ValueError("scale must have shape [B,T,O,1]")
     rotation = rotation / rotation.norm(dim=-1, keepdim=True).clamp_min(1e-8)
     b, _, o, _ = translation.shape
     ref_t = translation.gather(1, reference_indices[:, None, :, None].expand(b, 1, o, 3)).squeeze(1)
@@ -202,7 +247,11 @@ def relative_object_pose(translation: torch.Tensor, rotation: torch.Tensor,
         w1*w2 - x1*x2 - y1*y2 - z1*z2,
     ), dim=-1)
     relative_q = relative_q / relative_q.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-    return torch.cat((local_t, relative_q), dim=-1)
+    if scale is None:
+        return torch.cat((local_t, relative_q), dim=-1)
+    ref_scale = scale.gather(1, reference_indices[:, None, :, None].expand(b, 1, o, 1)).squeeze(1)
+    relative_scale = scale / ref_scale[:, None].clamp_min(1e-8)
+    return torch.cat((local_t, relative_q, relative_scale), dim=-1)
 
 
 class CanonicalObjectMemory(nn.Module):
@@ -227,7 +276,7 @@ class CanonicalObjectMemory(nn.Module):
             nn.LayerNorm(channels), nn.Linear(channels, channels), nn.SiLU()
         )
         self.pose_conditioner = nn.Sequential(
-            nn.Linear(7, channels), nn.SiLU(), nn.Linear(channels, channels)
+            nn.Linear(8, channels), nn.SiLU(), nn.Linear(channels, channels)
         )
         # Preserve old-checkpoint behavior until training learns pose conditioning.
         nn.init.zeros_(self.pose_conditioner[-1].weight)
@@ -487,6 +536,9 @@ class CanonicalObjectMemory(nn.Module):
 
     @staticmethod
     def _pose(value: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
-        if value.shape != reference.shape[:3] + (7,):
-            raise ValueError("relative_pose must have shape [B,T,O,7]")
+        if value.shape == reference.shape[:3] + (7,):
+            scale = torch.ones(value.shape[:-1] + (1,), device=value.device, dtype=value.dtype)
+            value = torch.cat((value, scale), dim=-1)
+        elif value.shape != reference.shape[:3] + (8,):
+            raise ValueError("relative_pose must have shape [B,T,O,7] or [B,T,O,8]")
         return value.to(device=reference.device, dtype=reference.dtype)

@@ -64,6 +64,11 @@ VARIANTS = [
 ]
 
 
+def guidance_tag(value: float) -> str:
+    text = f"{value:g}".replace("-", "m").replace(".", "p")
+    return f"g{text}"
+
+
 def parse_model(raw: str) -> ModelSpec:
     if "=" not in raw:
         raise argparse.ArgumentTypeError("models must be TAG=TRANSFORMER_DIR")
@@ -96,6 +101,15 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--cuda-visible-devices", default=None, help="Optional CUDA_VISIBLE_DEVICES value for inference.")
     ap.add_argument("--gpu-id", default=None, help="Alias for --cuda-visible-devices when using one GPU id.")
     ap.add_argument("--variant", action="append", choices=[v.tag for v in VARIANTS], help="Run only selected variant(s).")
+    ap.add_argument(
+        "--cfg-sweep",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Run a guidance-only sweep using --cfg-sweep-frames and --cfg-sweep-ar-block, e.g. 1 2 3 5 7.",
+    )
+    ap.add_argument("--cfg-sweep-frames", type=int, default=48)
+    ap.add_argument("--cfg-sweep-ar-block", type=int, default=4)
     ap.add_argument("--force-inference", action="store_true", help="Rerun inference even when args.json exists for a variant.")
     ap.add_argument("--force-metrics", action="store_true", help="Rerun reconstruction/physics metrics even when metrics.json exists.")
     ap.add_argument("--force-gifs", action="store_true", help="Overwrite aligned GIFs even when they exist.")
@@ -141,6 +155,21 @@ def selected_variants(names: list[str] | None) -> list[Variant]:
         return list(VARIANTS)
     requested = set(names)
     return [variant for variant in VARIANTS if variant.tag in requested]
+
+
+def cfg_sweep_variants(args: argparse.Namespace) -> list[Variant] | None:
+    if args.cfg_sweep is None:
+        return None
+    return [
+        Variant(
+            f"{args.cfg_sweep_frames}f_b{args.cfg_sweep_ar_block}_{guidance_tag(guidance)}",
+            args.cfg_sweep_frames,
+            args.cfg_sweep_ar_block,
+            guidance,
+            "CFG sweep",
+        )
+        for guidance in args.cfg_sweep
+    ]
 
 
 def selected_models(args: argparse.Namespace) -> list[ModelSpec]:
@@ -330,7 +359,9 @@ def main() -> None:
     args.dataset_root = args.dataset_root.expanduser().resolve()
     args.eval_root = args.eval_root.expanduser().resolve()
     models = selected_models(args)
-    variants = selected_variants(args.variant)
+    if args.cfg_sweep is not None and args.variant is not None:
+        raise SystemExit("--cfg-sweep and --variant are mutually exclusive")
+    variants = cfg_sweep_variants(args) or selected_variants(args.variant)
     if not variants:
         raise SystemExit("No variants selected")
 

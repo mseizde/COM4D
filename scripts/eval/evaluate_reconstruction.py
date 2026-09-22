@@ -245,6 +245,217 @@ def metadata_gt_position_tracks(root: Path) -> dict[str, dict[int, np.ndarray]]:
     return {object_id: frames for object_id, frames in tracks.items() if frames}
 
 
+def gt_geometry_names(metadata: dict) -> list[str]:
+    render_objects = metadata.get("render_objects")
+    if isinstance(render_objects, list):
+        return [name for name in render_objects if isinstance(name, str)]
+    objects = metadata.get("objects")
+    if isinstance(objects, dict):
+        return [name for name in objects if isinstance(name, str)]
+    return ["ball_0", "ball_1", "floor"]
+
+
+def metadata_quaternion_matrix(item: dict) -> np.ndarray:
+    quat = item.get("quaternion_blender_wxyz")
+    if quat is not None:
+        return trimesh.transformations.quaternion_matrix(quat)
+    quat = item.get("quaternion")
+    if quat is None:
+        return np.eye(4, dtype=np.float64)
+    xyzw = np.asarray(quat, dtype=np.float64)
+    if xyzw.shape != (4,) or not np.isfinite(xyzw).all():
+        return np.eye(4, dtype=np.float64)
+    return trimesh.transformations.quaternion_matrix([xyzw[3], xyzw[0], xyzw[1], xyzw[2]])
+
+
+def metadata_object_radius(metadata: dict, name: str, spec: dict) -> float:
+    radius = spec.get("radius")
+    if radius is None and isinstance(metadata.get("ball_radii"), dict):
+        radius = metadata["ball_radii"].get(name)
+    if radius is None and name.startswith("ball_"):
+        radius = metadata.get("ball_radius")
+    try:
+        value = float(radius)
+    except (TypeError, ValueError):
+        value = 0.25
+    return value if np.isfinite(value) and value > 0.0 else 0.25
+
+
+def metadata_box_extents(metadata: dict, name: str, spec: dict) -> np.ndarray | None:
+    for key in ("extents", "size"):
+        value = spec.get(key)
+        if value is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            return arr if arr.shape == (3,) and np.isfinite(arr).all() else None
+    for key in ("half_extents", "half_size"):
+        value = spec.get(key)
+        if value is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            return 2.0 * arr if arr.shape == (3,) and np.isfinite(arr).all() else None
+    props = metadata.get("object_properties")
+    if isinstance(props, dict):
+        value = props.get(f"{name}_half_extents")
+        if value is None and name == "wall":
+            value = props.get("wall_half_extents")
+        if value is None and name == "occluder_box":
+            value = props.get("occluder_box_half_extents")
+        if value is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            return 2.0 * arr if arr.shape == (3,) and np.isfinite(arr).all() else None
+    return None
+
+
+def box_mesh_vertices_faces(center: list[float], size: list[float]) -> tuple[list[list[float]], list[list[int]]]:
+    cx, cy, cz = (float(v) for v in center)
+    sx, sy, sz = (0.5 * float(v) for v in size)
+    vertices = [
+        [cx - sx, cy - sy, cz - sz],
+        [cx + sx, cy - sy, cz - sz],
+        [cx + sx, cy + sy, cz - sz],
+        [cx - sx, cy + sy, cz - sz],
+        [cx - sx, cy - sy, cz + sz],
+        [cx + sx, cy - sy, cz + sz],
+        [cx + sx, cy + sy, cz + sz],
+        [cx - sx, cy + sy, cz + sz],
+    ]
+    faces = [
+        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+        [0, 4, 5], [0, 5, 1], [1, 5, 6], [1, 6, 2],
+        [2, 6, 7], [2, 7, 3], [3, 7, 4], [3, 4, 0],
+    ]
+    return vertices, faces
+
+
+def combine_mesh_parts(parts: list[tuple[list[list[float]], list[list[int]]]]) -> tuple[list[list[float]], list[list[int]]]:
+    vertices = []
+    faces = []
+    for part_vertices, part_faces in parts:
+        offset = len(vertices)
+        vertices.extend(part_vertices)
+        faces.extend([[a + offset, b + offset, c + offset] for a, b, c in part_faces])
+    return vertices, faces
+
+
+def metadata_cylinder_mesh(spec: dict) -> trimesh.Trimesh:
+    return trimesh.creation.cylinder(
+        radius=float(spec.get("radius", 0.20)),
+        height=float(spec.get("height", spec.get("length", 0.40))),
+        sections=int(spec.get("sections", 48)),
+    )
+
+
+def metadata_triangular_ramp_mesh(spec: dict) -> trimesh.Trimesh:
+    length, width, height = (float(v) for v in spec.get("size", [1.5, 0.8, 0.35]))
+    lx = 0.5 * length
+    wy = 0.5 * width
+    vertices = np.asarray([
+        [-lx, -wy, 0.0], [lx, -wy, 0.0], [lx, -wy, height],
+        [-lx, wy, 0.0], [lx, wy, 0.0], [lx, wy, height],
+    ], dtype=np.float64)
+    faces = np.asarray([[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4], [0, 3, 5], [0, 5, 2], [0, 2, 1], [3, 4, 5]], dtype=np.int64)
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+
+def metadata_table_mesh(spec: dict) -> trimesh.Trimesh:
+    top_size = spec.get("size", [1.6, 0.9, 0.10])
+    top_height = float(spec.get("top_height", 0.58))
+    top_thickness = float(spec.get("top_thickness", top_size[2] if len(top_size) > 2 else 0.10))
+    leg_radius = float(spec.get("leg_radius", 0.045))
+    leg_count = int(spec.get("leg_count", 4))
+    parts = [box_mesh_vertices_faces([0.0, 0.0, top_height + 0.5 * top_thickness], [top_size[0], top_size[1], top_thickness])]
+    leg_size = [2.0 * leg_radius, 2.0 * leg_radius, top_height]
+    if leg_count == 1:
+        leg_centers = [[0.0, 0.0, 0.5 * top_height]]
+    else:
+        inset_x = max(0.0, 0.5 * float(top_size[0]) - 2.5 * leg_radius)
+        inset_y = max(0.0, 0.5 * float(top_size[1]) - 2.5 * leg_radius)
+        leg_centers = [[sx * inset_x, sy * inset_y, 0.5 * top_height] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)]
+    parts.extend(box_mesh_vertices_faces(center, leg_size) for center in leg_centers)
+    vertices, faces = combine_mesh_parts(parts)
+    return trimesh.Trimesh(vertices=np.asarray(vertices, dtype=np.float64), faces=np.asarray(faces), process=False)
+
+
+def metadata_canonical_mesh(metadata: dict, name: str) -> trimesh.Trimesh | None:
+    objects = metadata.get("objects")
+    spec = objects.get(name, {}) if isinstance(objects, dict) and isinstance(objects.get(name), dict) else {}
+    kind = str(spec.get("type", ""))
+    if name == "floor" or kind == "plane":
+        return trimesh.Trimesh(
+            vertices=[[-2.5, -2.5, 0.0], [2.5, -2.5, 0.0], [2.5, 2.5, 0.0], [-2.5, 2.5, 0.0]],
+            faces=[[0, 1, 2], [0, 2, 3]],
+            process=False,
+        )
+    if name.startswith("ball_") or kind == "sphere":
+        return trimesh.creation.icosphere(subdivisions=3, radius=metadata_object_radius(metadata, name, spec))
+    if kind in {"box", "cube", "cuboid"} or name in {"wall", "occluder_box"}:
+        extents = metadata_box_extents(metadata, name, spec)
+        if extents is not None:
+            return trimesh.creation.box(extents=extents)
+    if kind == "cylinder":
+        return metadata_cylinder_mesh(spec)
+    if kind in {"triangular_ramp", "ramp"}:
+        return metadata_triangular_ramp_mesh(spec)
+    if kind == "table":
+        return metadata_table_mesh(spec)
+    return None
+
+
+def load_physics_metadata(root: Path) -> dict | None:
+    metadata_path = root / "physics_metadata.json"
+    if not metadata_path.is_file():
+        return None
+    with metadata_path.open("r", encoding="utf-8") as handle:
+        metadata = json.load(handle)
+    return metadata if isinstance(metadata, dict) else None
+
+
+def metadata_frame_map(metadata: dict) -> dict[int, dict]:
+    frames = metadata.get("frames")
+    if not isinstance(frames, list):
+        return {}
+    return {
+        frame.get("frame"): frame
+        for frame in frames
+        if isinstance(frame, dict) and isinstance(frame.get("frame"), int)
+    }
+
+
+def metadata_primitive_specs(root: Path) -> tuple[dict[int, list[tuple[str, trimesh.Trimesh]]], dict[str, dict[int, tuple[str, trimesh.Trimesh]]]]:
+    metadata = load_physics_metadata(root)
+    if metadata is None:
+        return {}, {}
+    frames_by_index = metadata_frame_map(metadata)
+    if not frames_by_index:
+        return {}, {}
+    names = gt_geometry_names(metadata)
+    canonical = {name: mesh for name in names if (mesh := metadata_canonical_mesh(metadata, name)) is not None}
+    dynamic_names = dynamic_metadata_names(root)
+    object_ids = {name: f"object_{idx:03d}" for idx, name in enumerate(dynamic_names)}
+    scene_frames: dict[int, list[tuple[str, trimesh.Trimesh]]] = {}
+    object_tracks: dict[str, dict[int, tuple[str, trimesh.Trimesh]]] = {object_id: {} for object_id in object_ids.values()}
+    for frame, frame_data in sorted(frames_by_index.items()):
+        objects = frame_data.get("objects") if isinstance(frame_data.get("objects"), dict) else frame_data
+        scene_meshes = []
+        for name, source_mesh in canonical.items():
+            item = objects.get(name) if isinstance(objects, dict) else None
+            if name == "floor" and not isinstance(item, dict):
+                item = {"position": [0.0, 0.0, 0.0], "quaternion": [0.0, 0.0, 0.0, 1.0]}
+            if not isinstance(item, dict):
+                continue
+            mesh = source_mesh.copy()
+            matrix = metadata_quaternion_matrix(item)
+            position = item.get("location", item.get("position", [0.0, 0.0, 0.0]))
+            matrix[:3, 3] = np.asarray(position, dtype=np.float64)
+            mesh.apply_transform(matrix)
+            scene_meshes.append(mesh)
+            object_id = object_ids.get(name)
+            if object_id is not None:
+                object_tracks[object_id][frame] = (f"metadata:{name}:frame_{frame:04d}", mesh.copy())
+        if scene_meshes:
+            scene_frames[frame] = [(f"metadata:scene:frame_{frame:04d}", trimesh.util.concatenate(scene_meshes))]
+    return scene_frames, {object_id: frames for object_id, frames in object_tracks.items() if frames}
+
+
 def frame_paths(root: Path, pattern: str) -> dict[int, Path]:
     paths = {}
     for path in sorted(root.glob(pattern)):
@@ -293,8 +504,8 @@ def load_transformed_mesh(mesh_path: Path, transform_path: Path, ball_key: str) 
     return mesh
 
 
-def load_gt_scene(specs: list[tuple[Path, Path, str]]) -> trimesh.Trimesh:
-    meshes = [load_transformed_mesh(mesh_path, transform_path, ball_key) for mesh_path, transform_path, ball_key in specs]
+def load_gt_scene(specs: list[Any]) -> trimesh.Trimesh:
+    meshes = [gt_track_mesh(spec) for spec in specs]
     return trimesh.util.concatenate(meshes)
 
 
@@ -410,14 +621,18 @@ def translation_transform(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     return transform
 
 
-def gt_track_mesh(spec: Path | tuple[Path, Path, str]) -> trimesh.Trimesh:
+def gt_track_mesh(spec: Path | tuple[Path, Path, str] | tuple[str, trimesh.Trimesh]) -> trimesh.Trimesh:
+    if isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str):
+        return spec[1].copy()
     if isinstance(spec, tuple):
         mesh_path, transform_path, ball_key = spec
         return load_transformed_mesh(mesh_path, transform_path, ball_key)
     return scene_to_single_mesh(load_mesh_or_scene(spec)).copy()
 
 
-def gt_track_label(spec: Path | tuple[Path, Path, str]) -> str:
+def gt_track_label(spec: Path | tuple[Path, Path, str] | tuple[str, trimesh.Trimesh]) -> str:
+    if isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[0], str):
+        return spec[0]
     if isinstance(spec, tuple):
         mesh_path, transform_path, ball_key = spec
         return f"{mesh_path}@{transform_path}:{ball_key}"
@@ -737,11 +952,16 @@ def main() -> None:
     scene_rows = []
     pred_scenes = frame_paths(pred_dir, args.pred_scene_glob)
     gt_scenes = frame_paths(gt_dir, args.gt_scene_glob)
-    gt_metadata_scenes = {} if gt_scenes else metadata_gt_scene_frames(gt_dir)
+    gt_primitive_scenes, gt_primitive_tracks = metadata_primitive_specs(gt_dir)
+    if gt_primitive_scenes:
+        gt_scenes = {}
+        gt_metadata_scenes = gt_primitive_scenes
+    else:
+        gt_metadata_scenes = {} if gt_scenes else metadata_gt_scene_frames(gt_dir)
 
     pred_tracks = dynamic_object_paths(pred_dir)
     gt_file_tracks = dynamic_object_paths(gt_dir)
-    gt_object_tracks: dict[str, dict[int, Path | tuple[Path, Path, str]]] = gt_file_tracks or metadata_gt_tracks(gt_dir)
+    gt_object_tracks: dict[str, dict[int, Any]] = gt_primitive_tracks or gt_file_tracks or metadata_gt_tracks(gt_dir)
     gt_position_tracks = metadata_gt_position_tracks(gt_dir)
     alignment_source = "none"
 
@@ -858,7 +1078,7 @@ def main() -> None:
         print(f"[scene {scene_progress}/{total_scene_frames}] frame {frame}", flush=True)
         specs = gt_metadata_scenes[frame]
         gt_mesh = load_gt_scene(specs)
-        gt_label = "+".join(f"{mesh_path}@{transform_path}:{ball_key}" for mesh_path, transform_path, ball_key in specs)
+        gt_label = "+".join(gt_track_label(spec) for spec in specs)
         raw_metrics = None if skip_raw_metrics else mesh_metrics_for_gt_mesh(
             pred_scenes[frame],
             gt_mesh,

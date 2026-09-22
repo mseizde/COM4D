@@ -2845,6 +2845,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         masks: List[torch.Tensor],
         masks_static: List[torch.Tensor],
         all_masks: List[torch.Tensor],
+        all_static_masks: Optional[List[PipelineImageInput]],
         guidance_scale: float,
         block_size: int,
         num_static: int,
@@ -2858,6 +2859,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         scene_mix_cutoff: Union[int, float] = 10,
         mesh_dense_depth: int = 8,
         mesh_hierarchical_depth: int = 9,
+        strict_static_mask_condition: bool = False,
     ):
         total_parts = num_static + num_dynamic
         if total_parts == 0:
@@ -2880,14 +2882,22 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             dynamic_masked_images.append(_apply_mask(base_image, mask, keep_foreground=True, dilation_radius=0))
             # dynamic_masked_images[-1].save(f"debug_dynamic_masked_{idx}.png")
 
-        static_masked_image = first_frame
-        # static_masked_image.save("debug_static_masked.png")
-
         static_masked_images: List[PipelineImageInput] = []
-        static_masked_images.append(static_masked_image)
+        static_source_masks = all_static_masks if all_static_masks is not None else masks_static
+        for idx in range(min(len(static_source_masks or []), num_static)):
+            object_masks = static_source_masks[idx]
+            if first_frame_index >= len(object_masks):
+                continue
+            mask = object_masks[first_frame_index]
+            static_masked_images.append(
+                _apply_mask(base_image, mask, keep_foreground=True, dilation_radius=0)
+            )
+            # static_masked_images[-1].save(f"debug_static_masked_{idx}.png")
 
         if num_static > 0 and not static_masked_images:
             static_masked_images = [scene_masked_image] * num_static
+
+        print(f"Static scene conditioning images: {len(static_masked_images)} for {num_static} static parts")
 
         if num_dynamic > 0 and not dynamic_masked_images:
             dynamic_masked_images = [base_image] * num_dynamic
@@ -2906,6 +2916,11 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             if static_scene_embeds.shape[0] != num_static:
                 static_scene_embeds = self._tile_history_tensor(static_scene_embeds, num_static)
                 static_scene_uncond = self._tile_history_tensor(static_scene_uncond, num_static)
+
+        if strict_static_mask_condition and static_scene_embeds is not None:
+            static_full_embeds = static_scene_embeds
+            static_full_uncond = static_scene_uncond
+            print("Strict static mask conditioning: using selected static-mask embeds for scene matrix denoising")
 
         dynamic_embeds = None
         dynamic_uncond = None
@@ -3450,6 +3465,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         object_relative_poses: Optional[torch.Tensor] = None,
         mesh_dense_depth: int = 8,
         mesh_hierarchical_depth: int = 9,
+        strict_dynamic_spatial_condition: bool = False,
     ):
 
         foreground_frames_per_object: List[List[PipelineImageInput]] = []
@@ -3471,10 +3487,27 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
 
         static_frames_masked_with_all_masks = []
         for frame_idx, frame in enumerate(frames):
-            ## CONDITION TEST
-            # combined_mask = _combine_masks([masks[obj_idx][frame_idx] for obj_idx in range(len(masks))] + [masks_static[obj_idx][frame_idx] for obj_idx in range(len(masks_static))])
-            # static_frames_masked_with_all_masks.append(_apply_mask(frame, combined_mask, keep_foreground=True))
-            static_frames_masked_with_all_masks.append(frame)
+            if strict_dynamic_spatial_condition and masks_static:
+                selected_static_masks = [
+                    obj_masks[frame_idx]
+                    for obj_masks in masks_static
+                    if frame_idx < len(obj_masks)
+                ]
+                if selected_static_masks:
+                    combined_static_mask = _combine_masks(selected_static_masks)
+                    static_frames_masked_with_all_masks.append(
+                        _apply_mask(frame, combined_static_mask, keep_foreground=False, dilation_radius=0)
+                    )
+                else:
+                    static_frames_masked_with_all_masks.append(frame)
+            else:
+                ## CONDITION TEST
+                # combined_mask = _combine_masks([masks[obj_idx][frame_idx] for obj_idx in range(len(masks))] + [masks_static[obj_idx][frame_idx] for obj_idx in range(len(masks_static))])
+                # static_frames_masked_with_all_masks.append(_apply_mask(frame, combined_mask, keep_foreground=True))
+                static_frames_masked_with_all_masks.append(frame)
+
+        if strict_dynamic_spatial_condition:
+            print("Strict dynamic spatial conditioning: masking selected static objects out of full-frame spatial embeds")
 
         static_embeds = self.encode_image(static_frames_masked_with_all_masks, device, 1)[0]
 
@@ -4388,6 +4421,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         masks: Optional[List[PipelineImageInput]] = None,
         masks_static: Optional[List[PipelineImageInput]] = None,
         all_masks: Optional[List[PipelineImageInput]] = None,
+        all_static_masks: Optional[List[PipelineImageInput]] = None,
         amodal_masks: Optional[List[PipelineImageInput]] = None,
         trusted_full_mask_areas: Optional[List[float]] = None,
         object_relative_poses: Optional[torch.Tensor] = None,
@@ -4425,6 +4459,8 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         image_size: Optional[int] = None,
         mesh_dense_depth: int = 8,
         mesh_hierarchical_depth: int = 9,
+        strict_static_mask_condition: bool = False,
+        strict_dynamic_spatial_condition: bool = False,
 
     ):
         if len(frames) == 0:
@@ -4518,6 +4554,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 masks,
                 masks_static,
                 all_masks,
+                all_static_masks,
                 guidance_scale_scene,
                 block_size=scene_block_size,
                 num_static=scene_part_count,
@@ -4529,6 +4566,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 scene_mix_cutoff=scene_mix_cutoff,
                 mesh_dense_depth=mesh_dense_depth,
                 mesh_hierarchical_depth=mesh_hierarchical_depth,
+                strict_static_mask_condition=strict_static_mask_condition,
             )
 
             merged_scene = (
@@ -4580,6 +4618,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             object_relative_poses=object_relative_poses,
             mesh_dense_depth=mesh_dense_depth,
             mesh_hierarchical_depth=mesh_hierarchical_depth,
+            strict_dynamic_spatial_condition=strict_dynamic_spatial_condition,
         )
         animation_file = self._render_animation(
             scene_meshes,

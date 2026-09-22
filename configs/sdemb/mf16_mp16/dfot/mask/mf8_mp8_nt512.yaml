@@ -173,8 +173,8 @@ train:
   early_eval: 1000
   eval_freq: 1000
   save_freq: 1000
-  eval_freq_epoch: 15
-  save_freq_epoch: 15
+  eval_freq_epoch: 0
+  save_freq_epoch: 0
   ema_kwargs:
     decay: 0.9999
     use_ema_warmup: true

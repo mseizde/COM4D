@@ -355,7 +355,7 @@ def _collect_groups(input_root: str, max_files_in_group: int = 64) -> List[Tuple
             fpath = os.path.join(group_dir, f)
             if is_valid_glb(fpath):
                 files.append(fpath)
-            if len(files) >= max_files_in_group:
+            if max_files_in_group > 0 and len(files) >= max_files_in_group:
                 break
         if files:
             groups.append((group, files))
@@ -478,6 +478,8 @@ if __name__ == "__main__":
                         help="RGB triplet 'R,G,B' (0-255). Used with --apply-solid-color; defaults to a warm neutral.")
     parser.add_argument("--use-palette-color", action="store_true",
                         help="Assign a unique color per group using the built-in palette.")
+    parser.add_argument("--max-files-per-group", type=int, default=64,
+                        help="Maximum GLB files rendered per sequence group; use 0 to render all files.")
 
     args = parser.parse_args()
 
@@ -509,7 +511,7 @@ if __name__ == "__main__":
     os.makedirs(output_path, exist_ok=True)
 
     if os.path.isdir(input_path):
-        groups = _collect_groups(input_path)
+        groups = _collect_groups(input_path, max_files_in_group=max(0, int(args.max_files_per_group)))
         groups = groups[::-1]
         if not groups:
             print(

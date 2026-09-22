@@ -79,6 +79,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--default-orbit-output-name", default="animation_default_orbit.gif")
     ap.add_argument("--no-default-orbit-artifact", action="store_true", help="Do not write the standalone default-view orbit GIF.")
     ap.add_argument("--rotation-step-degrees", type=float, default=5.0, help="Viewpoint rotation per frame for rotating diagnostic and GT-overlay views.")
+    ap.add_argument(
+        "--gt-ball-wireframe-subdivisions",
+        type=int,
+        default=1,
+        help="Use a coarse icosphere for GT ball wireframes. Set <0 to use the canonical rendered mesh.",
+    )
     ap.add_argument("--insert-orbit-first-frame", action="store_true", help="Insert a frozen 360-degree prediction-space azimuth orbit after the first temporal frame.")
     ap.add_argument("--insert-orbit-last-frame", action="store_true", help="Insert a frozen 360-degree prediction-space azimuth orbit after the last temporal frame.")
     ap.add_argument("--insert-orbit-every", type=int, default=0, help="Insert a frozen prediction-space azimuth orbit after every N temporal frames; 0 disables periodic insertion.")
@@ -212,7 +218,14 @@ def source_images_for_paths(
         print(f"Warning: no source frames found in {source_dir}.")
         return [None] * len(frame_paths)
     if expected_num_frames is not None:
-        missing = sorted(set(range(expected_num_frames)).difference(source_frames))
+        expected_indices = {
+            frame_index
+            for frame_path in frame_paths
+            if (frame_index := parse_frame_index(frame_path)) is not None
+        }
+        if not expected_indices:
+            expected_indices = set(range(expected_num_frames))
+        missing = sorted(expected_indices.difference(source_frames))
         if missing:
             raise ValueError(f"GT video {source_dir} is missing frame indices: {missing}")
     output: list[Image.Image | None] = []
@@ -309,6 +322,19 @@ def scene_to_local_mesh(scene_or_mesh: trimesh.Scene | trimesh.Trimesh) -> trime
     return mesh
 
 
+def coarse_ball_wireframe_mesh(mesh: trimesh.Trimesh, subdivisions: int) -> trimesh.Trimesh:
+    if subdivisions < 0 or len(mesh.vertices) == 0:
+        return mesh
+    bounds = np.asarray(mesh.bounds, dtype=np.float64)
+    center = bounds.mean(axis=0)
+    radius = float(np.linalg.norm(bounds[1] - bounds[0]) / (2.0 * np.sqrt(3.0)))
+    if not np.isfinite(radius) or radius <= 0:
+        radius = 0.25
+    ball = trimesh.creation.icosphere(subdivisions=max(0, int(subdivisions)), radius=radius)
+    ball.apply_translation(center)
+    return ball
+
+
 def gt_geometry_names(metadata: dict) -> list[str]:
     render_objects = metadata.get("render_objects")
     if isinstance(render_objects, list):
@@ -318,11 +344,241 @@ def gt_geometry_names(metadata: dict) -> list[str]:
         return [name for name in objects if isinstance(name, str)]
     return ["ball_0", "ball_1", "floor"]
 
-def load_gt_scenes(gt_root: Path, frame_paths: list[Path]) -> list[trimesh.Scene]:
+
+def color_mesh(mesh: trimesh.Trimesh, rgba: tuple[int, int, int, int] = (0, 210, 235, 255)) -> trimesh.Trimesh:
+    if len(mesh.vertices) > 0:
+        mesh.visual = trimesh.visual.ColorVisuals(
+            mesh=mesh,
+            vertex_colors=np.tile(np.asarray(rgba, dtype=np.uint8), (len(mesh.vertices), 1)),
+        )
+    return mesh
+
+
+def metadata_quaternion_matrix(item: dict) -> np.ndarray:
+    quat = item.get("quaternion_blender_wxyz")
+    if quat is not None:
+        return trimesh.transformations.quaternion_matrix(quat)
+    quat = item.get("quaternion")
+    if quat is None:
+        return np.eye(4, dtype=np.float64)
+    xyzw = np.asarray(quat, dtype=np.float64)
+    if xyzw.shape != (4,) or not np.isfinite(xyzw).all():
+        return np.eye(4, dtype=np.float64)
+    return trimesh.transformations.quaternion_matrix([xyzw[3], xyzw[0], xyzw[1], xyzw[2]])
+
+
+def metadata_object_radius(metadata: dict, name: str, spec: dict) -> float:
+    radius = spec.get("radius")
+    if radius is None and isinstance(metadata.get("ball_radii"), dict):
+        radius = metadata["ball_radii"].get(name)
+    if radius is None and name.startswith("ball_"):
+        radius = metadata.get("ball_radius")
+    try:
+        value = float(radius)
+    except (TypeError, ValueError):
+        value = 0.25
+    return value if np.isfinite(value) and value > 0.0 else 0.25
+
+
+def metadata_box_extents(metadata: dict, name: str, spec: dict) -> np.ndarray | None:
+    for key in ("extents", "size"):
+        value = spec.get(key)
+        if value is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            return arr if arr.shape == (3,) and np.isfinite(arr).all() else None
+    for key in ("half_extents", "half_size"):
+        value = spec.get(key)
+        if value is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            return 2.0 * arr if arr.shape == (3,) and np.isfinite(arr).all() else None
+    props = metadata.get("object_properties")
+    if isinstance(props, dict):
+        value = props.get(f"{name}_half_extents")
+        if value is None and name == "wall":
+            value = props.get("wall_half_extents")
+        if value is None and name == "occluder_box":
+            value = props.get("occluder_box_half_extents")
+        if value is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            return 2.0 * arr if arr.shape == (3,) and np.isfinite(arr).all() else None
+    return None
+
+
+def box_mesh_vertices_faces(center: list[float], size: list[float]) -> tuple[list[list[float]], list[list[int]]]:
+    cx, cy, cz = (float(v) for v in center)
+    sx, sy, sz = (0.5 * float(v) for v in size)
+    vertices = [
+        [cx - sx, cy - sy, cz - sz],
+        [cx + sx, cy - sy, cz - sz],
+        [cx + sx, cy + sy, cz - sz],
+        [cx - sx, cy + sy, cz - sz],
+        [cx - sx, cy - sy, cz + sz],
+        [cx + sx, cy - sy, cz + sz],
+        [cx + sx, cy + sy, cz + sz],
+        [cx - sx, cy + sy, cz + sz],
+    ]
+    faces = [
+        [0, 1, 2],
+        [0, 2, 3],
+        [4, 6, 5],
+        [4, 7, 6],
+        [0, 4, 5],
+        [0, 5, 1],
+        [1, 5, 6],
+        [1, 6, 2],
+        [2, 6, 7],
+        [2, 7, 3],
+        [3, 7, 4],
+        [3, 4, 0],
+    ]
+    return vertices, faces
+
+
+def combine_mesh_parts(parts: list[tuple[list[list[float]], list[list[int]]]]) -> tuple[list[list[float]], list[list[int]]]:
+    vertices = []
+    faces = []
+    for part_vertices, part_faces in parts:
+        offset = len(vertices)
+        vertices.extend(part_vertices)
+        faces.extend([[a + offset, b + offset, c + offset] for a, b, c in part_faces])
+    return vertices, faces
+
+
+def metadata_cylinder_mesh(spec: dict) -> trimesh.Trimesh:
+    return trimesh.creation.cylinder(
+        radius=float(spec.get("radius", 0.20)),
+        height=float(spec.get("height", spec.get("length", 0.40))),
+        sections=int(spec.get("sections", 48)),
+    )
+
+
+def metadata_triangular_ramp_mesh(spec: dict) -> trimesh.Trimesh:
+    length, width, height = (float(v) for v in spec.get("size", [1.5, 0.8, 0.35]))
+    lx = 0.5 * length
+    wy = 0.5 * width
+    vertices = np.asarray(
+        [
+            [-lx, -wy, 0.0],
+            [lx, -wy, 0.0],
+            [lx, -wy, height],
+            [-lx, wy, 0.0],
+            [lx, wy, 0.0],
+            [lx, wy, height],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.asarray(
+        [[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4], [0, 3, 5], [0, 5, 2], [0, 2, 1], [3, 4, 5]],
+        dtype=np.int64,
+    )
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+
+def metadata_table_mesh(spec: dict) -> trimesh.Trimesh:
+    top_size = spec.get("size", [1.6, 0.9, 0.10])
+    top_height = float(spec.get("top_height", 0.58))
+    top_thickness = float(spec.get("top_thickness", top_size[2] if len(top_size) > 2 else 0.10))
+    leg_radius = float(spec.get("leg_radius", 0.045))
+    leg_count = int(spec.get("leg_count", 4))
+    parts = [box_mesh_vertices_faces([0.0, 0.0, top_height + 0.5 * top_thickness], [top_size[0], top_size[1], top_thickness])]
+    leg_size = [2.0 * leg_radius, 2.0 * leg_radius, top_height]
+    if leg_count == 1:
+        leg_centers = [[0.0, 0.0, 0.5 * top_height]]
+    else:
+        inset_x = max(0.0, 0.5 * float(top_size[0]) - 2.5 * leg_radius)
+        inset_y = max(0.0, 0.5 * float(top_size[1]) - 2.5 * leg_radius)
+        leg_centers = [[sx * inset_x, sy * inset_y, 0.5 * top_height] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)]
+    parts.extend(box_mesh_vertices_faces(center, leg_size) for center in leg_centers)
+    vertices, faces = combine_mesh_parts(parts)
+    return trimesh.Trimesh(vertices=np.asarray(vertices, dtype=np.float64), faces=np.asarray(faces), process=False)
+
+
+def metadata_canonical_mesh(metadata: dict, name: str, subdivisions: int) -> trimesh.Trimesh | None:
+    objects = metadata.get("objects")
+    spec = objects.get(name, {}) if isinstance(objects, dict) and isinstance(objects.get(name), dict) else {}
+    kind = str(spec.get("type", ""))
+    if name == "floor" or kind == "plane":
+        return trimesh.Trimesh(
+            vertices=[[-2.5, -2.5, 0.0], [2.5, -2.5, 0.0], [2.5, 2.5, 0.0], [-2.5, 2.5, 0.0]],
+            faces=[[0, 1, 2], [0, 2, 3]],
+            process=False,
+        )
+    if name.startswith("ball_") or kind == "sphere":
+        return trimesh.creation.icosphere(
+            subdivisions=max(0, int(subdivisions)),
+            radius=metadata_object_radius(metadata, name, spec),
+        )
+    if kind in {"box", "cube", "cuboid"} or name in {"wall", "occluder_box"}:
+        extents = metadata_box_extents(metadata, name, spec)
+        if extents is not None:
+            return trimesh.creation.box(extents=extents)
+    if kind == "cylinder":
+        return metadata_cylinder_mesh(spec)
+    if kind in {"triangular_ramp", "ramp"}:
+        return metadata_triangular_ramp_mesh(spec)
+    if kind == "table":
+        return metadata_table_mesh(spec)
+    return None
+
+
+def load_metadata_primitive_gt_scenes(
+    metadata: dict,
+    frame_paths: list[Path],
+    gt_ball_wireframe_subdivisions: int,
+) -> list[trimesh.Scene] | None:
+    frames = metadata.get("frames")
+    if not isinstance(frames, list):
+        return None
+    frames_by_index = {
+        frame.get("frame"): frame
+        for frame in frames
+        if isinstance(frame, dict) and isinstance(frame.get("frame"), int)
+    }
+    if not frames_by_index:
+        return None
+    names = gt_geometry_names(metadata)
+    canonical = {
+        name: mesh
+        for name in names
+        if (mesh := metadata_canonical_mesh(metadata, name, gt_ball_wireframe_subdivisions)) is not None
+    }
+    if not canonical:
+        return None
+
+    scenes = []
+    for frame_path in frame_paths:
+        frame_index = int(parse_frame_index(frame_path) or 0)
+        frame_data = frames_by_index.get(frame_index)
+        if not isinstance(frame_data, dict):
+            return None
+        objects = frame_data.get("objects") if isinstance(frame_data.get("objects"), dict) else frame_data
+        scene = trimesh.Scene()
+        for name, source_mesh in canonical.items():
+            item = objects.get(name) if isinstance(objects, dict) else None
+            if name == "floor" and not isinstance(item, dict):
+                item = {"position": [0.0, 0.0, 0.0], "quaternion": [0.0, 0.0, 0.0, 1.0]}
+            if not isinstance(item, dict):
+                continue
+            mesh = source_mesh.copy()
+            matrix = metadata_quaternion_matrix(item)
+            position = item.get("location", item.get("position", [0.0, 0.0, 0.0]))
+            matrix[:3, 3] = np.asarray(position, dtype=np.float64)
+            mesh.apply_transform(matrix)
+            scene.add_geometry(color_mesh(mesh), geom_name=f"gt_{name}")
+        scenes.append(scene)
+    return scenes
+
+
+def load_gt_scenes(gt_root: Path, frame_paths: list[Path], gt_ball_wireframe_subdivisions: int = 1) -> list[trimesh.Scene]:
     metadata_path = gt_root / "physics_metadata.json"
     mesh_dir = gt_root / "meshes"
     transform_dir = gt_root / "transforms"
+    metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else None
     if not mesh_dir.is_dir() or not transform_dir.is_dir():
+        if isinstance(metadata, dict):
+            metadata_scenes = load_metadata_primitive_gt_scenes(metadata, frame_paths, gt_ball_wireframe_subdivisions)
+            if metadata_scenes is not None:
+                return metadata_scenes
         direct_scenes = []
         for frame_path in frame_paths:
             frame_index = parse_frame_index(frame_path)
@@ -340,9 +596,8 @@ def load_gt_scenes(gt_root: Path, frame_paths: list[Path]) -> list[trimesh.Scene
                 scene.add_geometry(loaded)
                 direct_scenes.append(scene)
         return direct_scenes
-    if not metadata_path.is_file():
+    if metadata is None:
         raise FileNotFoundError(f"GT geometry requires physics_metadata.json with meshes/ and transforms/ under {gt_root}")
-    metadata = json.loads(metadata_path.read_text())
     names = [name for name in gt_geometry_names(metadata) if name == "floor" or (mesh_dir / f"{name}.glb").is_file()]
     if not names:
         raise FileNotFoundError(f"No canonical GT meshes found under {mesh_dir}")
@@ -351,6 +606,9 @@ def load_gt_scenes(gt_root: Path, frame_paths: list[Path]) -> list[trimesh.Scene
         for name in names
         if name != "floor"
     }
+    for name, mesh in list(canonical.items()):
+        if name.startswith("ball_"):
+            canonical[name] = coarse_ball_wireframe_mesh(mesh, gt_ball_wireframe_subdivisions)
     if "floor" in names:
         canonical["floor"] = trimesh.Trimesh(
             vertices=[[-2.5, -2.5, 0.0], [2.5, -2.5, 0.0], [2.5, 2.5, 0.0], [-2.5, 2.5, 0.0]],
@@ -375,9 +633,7 @@ def load_gt_scenes(gt_root: Path, frame_paths: list[Path]) -> list[trimesh.Scene
             matrix = trimesh.transformations.quaternion_matrix(item["quaternion_blender_wxyz"])
             matrix[:3, 3] = np.asarray(item["location"], dtype=np.float64)
             mesh.apply_transform(matrix)
-            color = np.tile(np.asarray([0, 210, 235, 255], dtype=np.uint8), (len(mesh.vertices), 1))
-            mesh.visual = trimesh.visual.ColorVisuals(mesh=mesh, vertex_colors=color)
-            scene.add_geometry(mesh, geom_name=f"gt_{name}")
+            scene.add_geometry(color_mesh(mesh), geom_name=f"gt_{name}")
         scenes.append(scene)
     return scenes
 
@@ -616,7 +872,7 @@ def render_export_dir(export_dir: Path, args: argparse.Namespace) -> str:
         if diagnostic_path in pending_paths:
             export_renderings(diagnostic_frames, str(diagnostic_path), fps=output_fps)
         if overlay_path in pending_paths:
-            gt_scenes = load_gt_scenes(gt_root, frame_paths)
+            gt_scenes = load_gt_scenes(gt_root, frame_paths, args.gt_ball_wireframe_subdivisions)
             aligned_scenes = [transformed_scene(scene, pred_to_gt_transform) for scene in scenes]
             rotation_center = sequence_bounds_center(gt_scenes)
             angles = [index * args.rotation_step_degrees for index in range(len(frame_paths))]

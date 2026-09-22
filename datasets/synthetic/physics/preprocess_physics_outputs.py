@@ -98,7 +98,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--include-static-parts",
         action="store_true",
-        help="Include interaction-relevant static geometry after dynamic parts: floor, wall, and occluder_box when present.",
+        help="Include all non-dynamic render objects as interaction parts after dynamic parts.",
     )
     parser.add_argument(
         "--floor-size",
@@ -196,11 +196,10 @@ def interaction_static_object_specs(metadata: dict) -> dict[str, dict]:
     specs = object_specs(metadata)
     render_order = metadata.get("render_objects")
     names = [name for name in render_order if isinstance(name, str)] if isinstance(render_order, list) else list(specs)
-    wanted = {"floor", "wall", "occluder_box"}
     return {
         name: specs[name]
         for name in names
-        if name in wanted and name in specs and not bool(specs[name].get("dynamic", name.startswith("ball_")))
+        if name in specs and not bool(specs[name].get("dynamic", name.startswith(("ball_", "rigid_", "cylinder_"))))
     }
 
 
@@ -251,6 +250,155 @@ def make_box_mesh(spec: dict, position: list[float], quat_xyzw: list[float]) -> 
     return mesh
 
 
+
+def box_mesh_vertices_faces(center, size):
+    cx, cy, cz = (float(v) for v in center)
+    sx, sy, sz = (0.5 * float(v) for v in size)
+    vertices = [
+        [cx - sx, cy - sy, cz - sz], [cx + sx, cy - sy, cz - sz],
+        [cx + sx, cy + sy, cz - sz], [cx - sx, cy + sy, cz - sz],
+        [cx - sx, cy - sy, cz + sz], [cx + sx, cy - sy, cz + sz],
+        [cx + sx, cy + sy, cz + sz], [cx - sx, cy + sy, cz + sz],
+    ]
+    faces = [
+        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+        [0, 4, 5], [0, 5, 1], [1, 5, 6], [1, 6, 2],
+        [2, 6, 7], [2, 7, 3], [3, 7, 4], [3, 4, 0],
+    ]
+    return vertices, faces
+
+
+def combine_mesh_parts(parts):
+    vertices = []
+    faces = []
+    for part_vertices, part_faces in parts:
+        offset = len(vertices)
+        vertices.extend(part_vertices)
+        faces.extend([[a + offset, b + offset, c + offset] for a, b, c in part_faces])
+    return vertices, faces
+
+
+def make_triangular_ramp_mesh(spec: dict, position: list[float], quat_xyzw: list[float]) -> trimesh.Trimesh:
+    length, width, height = (float(v) for v in spec.get("size", [1.5, 0.8, 0.35]))
+    lx = 0.5 * length
+    wy = 0.5 * width
+    vertices = np.asarray([
+        [-lx, -wy, 0.0], [lx, -wy, 0.0], [lx, -wy, height],
+        [-lx, wy, 0.0], [lx, wy, 0.0], [lx, wy, height],
+    ], dtype=np.float64)
+    faces = np.asarray([[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4], [0, 3, 5], [0, 5, 2], [0, 2, 1], [3, 4, 5]])
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    mesh.apply_transform(transform_matrix(position, quat_xyzw))
+    return mesh
+
+
+def make_table_mesh(spec: dict, position: list[float], quat_xyzw: list[float]) -> trimesh.Trimesh:
+    """Sample the exposed tabletop and leg surfaces with outward normals.
+
+    The tabletop underside is tiled around the leg footprints. This omits the
+    coincident tabletop/leg contact faces that a concatenation of closed boxes
+    would otherwise include in the surface training target.
+    """
+    top_size = spec.get("size", [1.6, 0.9, 0.10])
+    top_height = float(spec.get("top_height", 0.58))
+    top_thickness = float(spec.get("top_thickness", top_size[2] if len(top_size) > 2 else 0.10))
+    leg_radius = float(spec.get("leg_radius", 0.045))
+    leg_count = int(spec.get("leg_count", 4))
+    half_x, half_y = 0.5 * float(top_size[0]), 0.5 * float(top_size[1])
+    if leg_count == 1:
+        leg_centers = [(0.0, 0.0)]
+    else:
+        inset_x = max(0.0, half_x - 2.5 * leg_radius)
+        inset_y = max(0.0, half_y - 2.5 * leg_radius)
+        leg_centers = [(sx * inset_x, sy * inset_y) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)]
+
+    top_vertices, top_faces = box_mesh_vertices_faces(
+        [0.0, 0.0, top_height + 0.5 * top_thickness],
+        [top_size[0], top_size[1], top_thickness],
+    )
+    # The helper's winding points inward. Omit its bottom face, then reverse
+    # every remaining triangle after assembling the exposed surface.
+    parts = [(top_vertices, top_faces[2:])]
+    for x, y in leg_centers:
+        vertices, faces = box_mesh_vertices_faces(
+            [x, y, 0.5 * top_height],
+            [2.0 * leg_radius, 2.0 * leg_radius, top_height],
+        )
+        parts.append((vertices, faces[:2] + faces[4:]))  # bottom and sides; no leg top
+
+    x_edges = sorted({-half_x, half_x, *(v for x, _ in leg_centers for v in (x - leg_radius, x + leg_radius))})
+    y_edges = sorted({-half_y, half_y, *(v for _, y in leg_centers for v in (y - leg_radius, y + leg_radius))})
+    for x0, x1 in zip(x_edges, x_edges[1:]):
+        for y0, y1 in zip(y_edges, y_edges[1:]):
+            mid_x, mid_y = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            if any(abs(mid_x - x) < leg_radius and abs(mid_y - y) < leg_radius for x, y in leg_centers):
+                continue
+            vertices = [[x0, y0, top_height], [x1, y0, top_height],
+                        [x1, y1, top_height], [x0, y1, top_height]]
+            parts.append((vertices, [[0, 1, 2], [0, 2, 3]]))
+
+    vertices, faces = combine_mesh_parts(parts)
+    mesh = trimesh.Trimesh(
+        vertices=np.asarray(vertices, dtype=np.float64),
+        faces=np.asarray([face[::-1] for face in faces], dtype=np.int64),
+        process=False,
+    )
+    mesh.apply_transform(transform_matrix(position, quat_xyzw))
+    return mesh
+
+
+def make_cylinder_mesh(spec: dict, position: list[float], quat_xyzw: list[float]) -> trimesh.Trimesh:
+    mesh = trimesh.creation.cylinder(
+        radius=float(spec.get("radius", 0.20)),
+        height=float(spec.get("height", spec.get("length", 0.40))),
+        sections=int(spec.get("sections", 48)),
+    )
+    mesh.apply_transform(transform_matrix(position, quat_xyzw))
+    return mesh
+
+
+def asset_cache_key(spec: dict) -> tuple[str, str]:
+    mesh_path = str(Path(spec.get("mesh_path") or spec.get("render_mesh_path")).expanduser())
+    scale = spec.get("mesh_scale", spec.get("scale"))
+    return mesh_path, json.dumps(scale, sort_keys=True, default=str)
+
+
+def load_asset_base_mesh(spec: dict, mesh_cache: dict[tuple[str, str], trimesh.Trimesh]) -> trimesh.Trimesh:
+    mesh_path = spec.get("mesh_path") or spec.get("render_mesh_path")
+    if mesh_path is None:
+        raise ValueError("Asset mesh spec is missing mesh_path/render_mesh_path")
+    key = asset_cache_key(spec)
+    cached = mesh_cache.get(key)
+    if cached is not None:
+        return cached
+
+    loaded = trimesh.load(Path(mesh_path).expanduser(), force="scene", process=False)
+    if isinstance(loaded, trimesh.Scene):
+        meshes = [mesh.copy() for mesh in loaded.dump(concatenate=False) if isinstance(mesh, trimesh.Trimesh)]
+        mesh = trimesh.util.concatenate(meshes) if meshes else trimesh.Trimesh()
+    else:
+        mesh = loaded.copy()
+    scale = spec.get("mesh_scale", spec.get("scale"))
+    if scale is not None:
+        mesh.apply_scale(float(scale) if isinstance(scale, (int, float)) else np.asarray(scale, dtype=np.float64))
+    mesh_cache[key] = mesh
+    return mesh
+
+
+def make_asset_mesh(
+    spec: dict,
+    position: list[float],
+    quat_xyzw: list[float],
+    mesh_cache: dict[tuple[str, str], trimesh.Trimesh],
+) -> trimesh.Trimesh:
+    mesh_path = spec.get("mesh_path") or spec.get("render_mesh_path")
+    if not mesh_path:
+        return make_box_mesh(spec, position, quat_xyzw)
+    mesh = load_asset_base_mesh(spec, mesh_cache).copy()
+    mesh.apply_transform(transform_matrix(position, quat_xyzw))
+    return mesh
+
+
 def make_floor_mesh(size: float) -> trimesh.Trimesh:
     half = float(size) * 0.5
     return trimesh.Trimesh(
@@ -271,6 +419,7 @@ def make_object_mesh(
     frame: dict,
     sphere_subdivisions: int,
     floor_size: float,
+    mesh_cache: dict[tuple[str, str], trimesh.Trimesh],
 ) -> trimesh.Trimesh:
     position, quat_xyzw = object_pose(name, spec, frame)
     object_type = str(spec.get("type", "sphere")).lower()
@@ -278,6 +427,14 @@ def make_object_mesh(
         return make_sphere_mesh(spec, position, quat_xyzw, sphere_subdivisions)
     if object_type in {"box", "cube", "cuboid"}:
         return make_box_mesh(spec, position, quat_xyzw)
+    if object_type == "cylinder":
+        return make_cylinder_mesh(spec, position, quat_xyzw)
+    if object_type in {"triangular_ramp", "ramp"}:
+        return make_triangular_ramp_mesh(spec, position, quat_xyzw)
+    if object_type == "table":
+        return make_table_mesh(spec, position, quat_xyzw)
+    if object_type in {"mesh", "asset"}:
+        return make_asset_mesh(spec, position, quat_xyzw, mesh_cache)
     if object_type in {"plane", "floor"}:
         mesh = make_floor_mesh(floor_size)
         mesh.apply_transform(transform_matrix(position, quat_xyzw))
@@ -291,12 +448,13 @@ def build_frame_meshes(
     subdivisions: int,
     include_static_parts: bool,
     floor_size: float,
+    mesh_cache: dict[tuple[str, str], trimesh.Trimesh],
 ) -> list[tuple[str, trimesh.Trimesh]]:
     specs = part_object_specs(metadata, include_static_parts)
     if not specs:
         raise ValueError("Metadata does not define any dynamic objects.")
     return [
-        (name, make_object_mesh(name, spec, frame, subdivisions, floor_size))
+        (name, make_object_mesh(name, spec, frame, subdivisions, floor_size, mesh_cache))
         for name, spec in specs.items()
     ]
 
@@ -307,6 +465,7 @@ def compute_sequence_normalization(
     subdivisions: int,
     include_static_parts: bool,
     floor_size: float,
+    mesh_cache: dict[tuple[str, str], trimesh.Trimesh],
 ) -> tuple[np.ndarray, float]:
     min_corner = None
     max_corner = None
@@ -317,6 +476,7 @@ def compute_sequence_normalization(
             subdivisions,
             include_static_parts=include_static_parts,
             floor_size=floor_size,
+            mesh_cache=mesh_cache,
         )
         for _, mesh in named_part_meshes:
             bounds = np.asarray(mesh.bounds, dtype=np.float64)
@@ -417,6 +577,7 @@ def process_sequence(
         metadata = json.load(f)
     ordered_specs = part_object_specs(metadata, include_static_parts)
     part_names = list(ordered_specs)
+    mesh_cache: dict[tuple[str, str], trimesh.Trimesh] = {}
 
     processed_metadata_path = output_root / "metadata" / sequence_name / "physics_metadata.json"
     processed_metadata_path.parent.mkdir(parents=True, exist_ok=True)
@@ -436,6 +597,7 @@ def process_sequence(
             sphere_subdivisions,
             include_static_parts=include_static_parts,
             floor_size=floor_size,
+            mesh_cache=mesh_cache,
         )
 
     glb_dir = output_root / "glb" / sequence_name
@@ -465,6 +627,7 @@ def process_sequence(
                 sphere_subdivisions,
                 include_static_parts=include_static_parts,
                 floor_size=floor_size,
+                mesh_cache=mesh_cache,
             )
             if sequence_normalize_surfaces:
                 named_part_meshes = [

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import random
 import shutil
 import subprocess
@@ -14,10 +15,28 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = REPO_ROOT.parent
+PHYSICS_DIR = REPO_ROOT / "datasets" / "synthetic" / "physics"
 RUN_ONE = REPO_ROOT / "datasets" / "synthetic" / "physics" / "run_physics_pipeline.py"
 PREPARE_INPUT = REPO_ROOT / "scripts" / "eval" / "prepare_physics_inference_input.py"
 DEFAULT_ROOT = Path("/mnt/mocap_b/work/com4d/datasets/synthetic/physics_compare")
 DEFAULT_BLENDER = PROJECT_ROOT / "tools" / "blender-3.6.5-linux-x64" / "blender"
+
+
+BASE_SCENARIOS = {"two_ball_collision", "ball_drop", "rolling_occluder", "wall_impact"}
+EXTENDED_SCENARIOS = {
+    "cuboid_fall_occluded",
+    "cuboid_tip_occluded",
+    "sphere_hits_cuboid_occluded",
+    "ball_bounce_static_cube",
+    "cuboid_drop",
+    "cuboid_tip",
+    "cube_slide",
+    "table_edge_fall",
+    "stacked_cuboids",
+    "rigid_push",
+    "cylinder_ramp",
+}
+ALL_SCENARIOS = BASE_SCENARIOS | EXTENDED_SCENARIOS
 
 
 SCENARIO_SAMPLING_DEFAULTS = {
@@ -127,7 +146,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--scenarios",
         default="two_ball_collision",
-        help="Comma-separated physics tests to cycle through: two_ball_collision,ball_drop,rolling_occluder,wall_impact.",
+        help=(
+            "Comma-separated physics tests to cycle through, including "
+            "two_ball_collision,ball_drop,rolling_occluder,wall_impact,"
+            "cuboid_drop,cuboid_tip,cube_slide,table_edge_fall,stacked_cuboids,"
+            "rigid_push,cylinder_ramp,ball_bounce_static_cube,sphere_hits_cuboid_occluded,cuboid_tip_occluded,cuboid_fall_occluded."
+        ),
     )
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--blender-bin", type=Path, default=DEFAULT_BLENDER)
@@ -135,8 +159,16 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--blender-threads", type=int, default=1)
     ap.add_argument("--resolution", type=int, default=518)
     ap.add_argument("--samples", type=int, default=32)
+    ap.add_argument(
+        "--render-timeout",
+        type=float,
+        default=0.0,
+        help="Maximum seconds to allow each Blender render subprocess to run. Use 0 to disable.",
+    )
     ap.add_argument("--input-mode", choices=("symlink", "copy"), default="copy")
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--skip-existing", action="store_true", help="Skip cases with raw metadata, rendered frames, and prepared masks.")
+    ap.add_argument("--retries", type=int, default=0, help="Retry failed case generation with a resampled seed/index.")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-save-depth", action="store_true")
     ap.add_argument("--no-save-normals", action="store_true")
@@ -157,6 +189,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--angular-speed-range", type=float, nargs=2, default=[-6.0, 6.0])
     ap.add_argument("--restitution-range", type=float, nargs=2, default=None)
     ap.add_argument("--friction-range", type=float, nargs=2, default=None)
+    ap.add_argument("--rigid-size-x-range", type=float, nargs=2, default=None)
+    ap.add_argument("--rigid-size-y-range", type=float, nargs=2, default=None)
+    ap.add_argument("--rigid-size-z-range", type=float, nargs=2, default=None)
+    ap.add_argument("--tilt-range", type=float, nargs=2, default=None)
+    ap.add_argument("--stable-tip-tilt-range", type=float, nargs=2, default=None)
+    ap.add_argument("--stable-tip-angular-speed-range", type=float, nargs=2, default=None)
     ap.add_argument("--looks", default="red,blue,green,orange,white,black,basketball,football")
     ap.add_argument("--floor-looks", default="gray,light_gray,blue_gray")
     ap.add_argument("--camera-distance-range", type=float, nargs=2, default=None)
@@ -171,16 +209,20 @@ def parse_args() -> argparse.Namespace:
 
 def scenario_list(raw: str) -> list[str]:
     scenarios = [item.strip() for item in raw.split(",") if item.strip()]
-    valid = {"two_ball_collision", "ball_drop", "rolling_occluder", "wall_impact"}
-    invalid = [item for item in scenarios if item not in valid]
+    invalid = [item for item in scenarios if item not in ALL_SCENARIOS]
     if invalid:
-        raise ValueError(f"Unknown scenario(s): {invalid}. Valid scenarios: {sorted(valid)}")
+        raise ValueError(f"Unknown scenario(s): {invalid}. Valid scenarios: {sorted(ALL_SCENARIOS)}")
     return scenarios or ["two_ball_collision"]
 
 
 def extend_vec(cmd: list[str], flag: str, values: list[float]) -> None:
     cmd.append(flag)
-    cmd.extend(str(value) for value in values)
+    cmd.extend(cli_float(value) for value in values)
+
+
+def cli_float(value: float) -> str:
+    text = f"{float(value):.17f}".rstrip("0").rstrip(".")
+    return "0" if text in {"", "-0"} else text
 
 
 def scenario_default_range(scenario: str, key: str) -> list[float]:
@@ -209,7 +251,17 @@ def scenario_camera_focal_length(scenario: str) -> float:
     return float(defaults.get("camera_focal_length", fallback.get(scenario, 35.0)))
 
 
+def extended_sample_params(args: argparse.Namespace, sample_index: int, scenario: str) -> dict[str, object]:
+    sys.path.insert(0, str(PHYSICS_DIR))
+    import generate_physics_dataset as sampler  # type: ignore
+
+    return sampler.sample_params(args, sample_index, scenario)
+
+
 def sample_params(args: argparse.Namespace, sample_index: int, scenario: str) -> dict[str, object]:
+    if scenario in EXTENDED_SCENARIOS:
+        return extended_sample_params(args, sample_index, scenario)
+
     rng = random.Random(args.seed + sample_index)
     radius_range = parse_range(range_arg(args, scenario, "radius_range"), "--radius-range")
     mass_range = parse_range(range_arg(args, scenario, "mass_range"), "--mass-range")
@@ -358,12 +410,16 @@ def build_pipeline_cmd(args: argparse.Namespace, raw_dir: Path, params: dict[str
         params["ball_0_look"],
         "--ball-1-look",
         params["ball_1_look"],
+        "--rigid-look",
+        params.get("rigid_look", params["ball_0_look"]),
         "--floor-look",
         params["floor_look"],
         "--resolution",
         args.resolution,
         "--samples",
         args.samples,
+        "--render-timeout",
+        cli_float(args.render_timeout),
         "--device",
         args.device,
         "--blender-threads",
@@ -375,19 +431,50 @@ def build_pipeline_cmd(args: argparse.Namespace, raw_dir: Path, params: dict[str
         cmd.append("--save-normals")
     if args.no_save_camera_metadata:
         cmd.append("--skip-camera-metadata")
+
+    scenario_config = params.get("scenario_config")
+    if scenario_config:
+        config_path = raw_dir / "scenario_config_eval.json"
+        if not args.dry_run:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            config_path.write_text(json.dumps(scenario_config, indent=2), encoding="utf-8")
+        cmd.extend(["--scenario-config", str(config_path)])
+
     cmd.extend(["--drop-height", str(params["drop_height"])])
     extend_vec(cmd, "--wall-position", [params["wall_distance"], 0.0, 1.0])  # type: ignore[list-item]
     extend_vec(cmd, "--wall-half-extents", [0.05, 2.5, 1.0])
     extend_vec(cmd, "--occluder-position", [0.0, params["occluder_y"], params["occluder_size"]])  # type: ignore[list-item]
     extend_vec(cmd, "--occluder-half-extents", [params["occluder_size"], params["occluder_size"], params["occluder_size"]])  # type: ignore[list-item]
+    if params.get("ball_0_position") is not None:
+        extend_vec(cmd, "--ball-0-position", params["ball_0_position"])  # type: ignore[arg-type]
     extend_vec(cmd, "--ball-0-xy", params["ball_0_xy"])  # type: ignore[arg-type]
     extend_vec(cmd, "--ball-1-xy", params["ball_1_xy"])  # type: ignore[arg-type]
     extend_vec(cmd, "--ball-0-velocity", params["ball_0_velocity"])  # type: ignore[arg-type]
     extend_vec(cmd, "--ball-1-velocity", params["ball_1_velocity"])  # type: ignore[arg-type]
     extend_vec(cmd, "--ball-0-angular-velocity", params["ball_0_angular_velocity"])  # type: ignore[arg-type]
     extend_vec(cmd, "--ball-1-angular-velocity", params["ball_1_angular_velocity"])  # type: ignore[arg-type]
+    if "rigid_size" in params:
+        extend_vec(cmd, "--rigid-size", params["rigid_size"])  # type: ignore[arg-type]
+    if "rigid_mass" in params:
+        cmd.extend(["--rigid-mass", str(params["rigid_mass"])])
+    if "rigid_position" in params:
+        extend_vec(cmd, "--rigid-position", params["rigid_position"])  # type: ignore[arg-type]
+    if "rigid_quaternion" in params:
+        extend_vec(cmd, "--rigid-quaternion", params["rigid_quaternion"])  # type: ignore[arg-type]
+    if "rigid_velocity" in params:
+        extend_vec(cmd, "--rigid-velocity", params["rigid_velocity"])  # type: ignore[arg-type]
+    if "rigid_angular_velocity" in params:
+        extend_vec(cmd, "--rigid-angular-velocity", params["rigid_angular_velocity"])  # type: ignore[arg-type]
     return cmd
 
+
+def raw_case_complete(raw_dir: Path, input_dir: Path) -> bool:
+    return (
+        (raw_dir / "physics_metadata.json").is_file()
+        and any((raw_dir / "render_rgb").glob("frame_*.png"))
+        and any(input_dir.glob("frames/frame_*.png"))
+        and any(input_dir.glob("masks/frame_*_object_*.png"))
+    )
 
 def main() -> None:
     args = parse_args()
@@ -408,22 +495,44 @@ def main() -> None:
             for path in (raw_dir, input_dir):
                 if path.exists() and not args.dry_run:
                     shutil.rmtree(path)
-        params = sample_params(args, sample_index, scenario)
-        run(build_pipeline_cmd(args, raw_dir, params, scenario), dry_run=args.dry_run)
-        run(
-            [
-                sys.executable,
-                PREPARE_INPUT,
-                "--raw-dir",
-                raw_dir,
-                "--output-dir",
-                input_dir,
-                "--mode",
-                args.input_mode,
-                "--overwrite",
-            ],
-            dry_run=args.dry_run,
-        )
+        if args.skip_existing and raw_case_complete(raw_dir, input_dir):
+            print(f"Skipping existing case: {sample_name}", flush=True)
+            continue
+        max_attempts = max(1, int(args.retries) + 1)
+        last_error: subprocess.CalledProcessError | None = None
+        for attempt in range(1, max_attempts + 1):
+            retry_sample_index = sample_index if attempt == 1 else sample_index + attempt * 1_000_000
+            if attempt > 1:
+                print(
+                    f"Retrying {sample_name}: attempt {attempt}/{max_attempts}; "
+                    f"resample_index={retry_sample_index}",
+                    flush=True,
+                )
+                for path in (raw_dir, input_dir):
+                    if path.exists() and not args.dry_run:
+                        shutil.rmtree(path)
+            params = sample_params(args, retry_sample_index, scenario)
+            try:
+                run(build_pipeline_cmd(args, raw_dir, params, scenario), dry_run=args.dry_run)
+                run(
+                    [
+                        sys.executable,
+                        PREPARE_INPUT,
+                        "--raw-dir",
+                        raw_dir,
+                        "--output-dir",
+                        input_dir,
+                        "--mode",
+                        args.input_mode,
+                        "--overwrite",
+                    ],
+                    dry_run=args.dry_run,
+                )
+                break
+            except subprocess.CalledProcessError as exc:
+                last_error = exc
+                if attempt >= max_attempts:
+                    raise
 
 
 if __name__ == "__main__":
