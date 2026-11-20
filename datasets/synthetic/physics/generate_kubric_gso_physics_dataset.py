@@ -11,6 +11,7 @@ local Blender 3.6 install.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 import json
 import math
@@ -111,9 +112,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-occlusion-resample-retries", type=int, default=4, help="Resample occlusion trajectories that do not show visible-to-occluded masks.")
     parser.add_argument("--max-focus-resample-retries", type=int, default=19, help="Resample focused scenes that remain too small or leave the frame.")
     parser.add_argument("--min-focused-asset-coverage", type=float, default=0.05, help="Minimum median amodal image fraction for each focused asset.")
+    parser.add_argument(
+        "--min-focused-first-frame-coverage",
+        type=float,
+        default=0.005,
+        help="Early one-frame screening threshold; full-sequence median coverage still uses --min-focused-asset-coverage.",
+    )
     parser.add_argument("--camera-distance-step", type=float, default=0.35)
     parser.add_argument("--max-camera-distance", type=float, default=5.0)
     parser.add_argument("--asset-id-file", type=Path, help="Optional newline-delimited allow-list of GSO asset IDs.")
+    parser.add_argument("--asset-history-root", type=Path, action="append", default=[], help="Additional raw output root(s) to scan so earlier GSO assets are avoided across runs.")
     return parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else None)
 
 
@@ -188,9 +196,71 @@ def object_size(obj: Any, scale: float) -> list[float]:
     return [max((hi - lo) * scale, 0.025) for lo, hi in zip(mins, maxs)]
 
 
-def choose_asset(asset_source: Any, asset_ids: list[str], rng: random.Random, target_extent=(0.28, 0.55), min_face_ratio: float = 0.0) -> tuple[str, str, float, list[float], float]:
-    for _ in range(20):
-        asset_id = rng.choice(asset_ids)
+def choose_asset(
+    asset_source: Any,
+    asset_ids: list[str],
+    rng: random.Random,
+    target_extent=(0.28, 0.55),
+    min_face_ratio: float = 0.0,
+    usage_counts: dict[str, int] | None = None,
+) -> tuple[str, str, float, list[float], float]:
+    return choose_asset_with_usage(asset_source, asset_ids, rng, target_extent, min_face_ratio, usage_counts)
+
+
+def asset_family(asset_id: str) -> str:
+    """Coarse visual category used to avoid near-identical GSO variants."""
+    text = asset_id.lower().replace("_", " ").replace("-", " ")
+    rules = (
+        ("ink_cartridge", ("cartridge", "toner")),
+        ("footwear", ("shoe", "loafer", "boot", "oxford", "bahama", "sandal", "sneaker")),
+        ("bowl", ("bowl",)),
+        ("toy_blocks", ("wagon", "blocks", "block")),
+        ("animal", ("rhino", "animal", "bird", "dog", "cat")),
+        ("confectionery", ("candy", "chocolate", "butterfinger")),
+        ("kitchen_tool", ("opener", "spatula", "ladle", "whisk")),
+        ("drinkware", ("mug", "tumbler", "goblet", "glass")),
+        ("container", ("bottle", "can", "jar", "tin")),
+        ("box", ("box", "carton", "case")),
+    )
+    for family, keywords in rules:
+        if any(keyword in text for keyword in keywords):
+            return family
+    # Unknown names remain separate rather than being grouped speculatively.
+    return text
+
+
+def choose_asset_with_usage(
+    asset_source: Any,
+    asset_ids: list[str],
+    rng: random.Random,
+    target_extent=(0.28, 0.55),
+    min_face_ratio: float = 0.0,
+    usage_counts: dict[str, int] | None = None,
+) -> tuple[str, str, float, list[float], float]:
+    usage_counts = usage_counts if usage_counts is not None else {}
+    attempted: set[str] = set()
+    for _ in range(min(20, len(asset_ids))):
+        options = [asset_id for asset_id in asset_ids if asset_id not in attempted]
+        if not options:
+            break
+        if usage_counts:
+            unused = [asset_id for asset_id in options if usage_counts.get(asset_id, 0) == 0]
+            candidates = unused or options
+            family_counts = Counter({
+                asset_family(candidate): sum(
+                    count for used_id, count in usage_counts.items()
+                    if asset_family(used_id) == asset_family(candidate)
+                )
+                for candidate in candidates
+            })
+            min_family_use = min(family_counts.values())
+            candidates = [candidate for candidate in candidates if family_counts[asset_family(candidate)] == min_family_use]
+            min_asset_use = min(usage_counts.get(candidate, 0) for candidate in candidates)
+            candidates = [candidate for candidate in candidates if usage_counts.get(candidate, 0) == min_asset_use]
+            asset_id = rng.choice(candidates)
+        else:
+            asset_id = rng.choice(options)
+        attempted.add(asset_id)
         obj = asset_source.create(asset_id=asset_id, name="asset_tmp")
         mins, maxs = mesh_bounds(obj)
         extents = sorted((hi - lo for lo, hi in zip(mins, maxs)), reverse=True)
@@ -204,7 +274,30 @@ def choose_asset(asset_source: Any, asset_ids: list[str], rng: random.Random, ta
     if not mesh_path.is_file():
         raise FileNotFoundError(f"GSO render mesh not found for {asset_id}: {mesh_path}")
     mass = rng.uniform(0.25, 1.6)
+    usage_counts[asset_id] = usage_counts.get(asset_id, 0) + 1
     return asset_id, str(mesh_path.resolve()), float(scale), object_size(obj, scale), mass
+
+
+def asset_usage_from_roots(roots: list[Path]) -> dict[str, int]:
+    usage: dict[str, int] = {}
+    seen_configs: set[Path] = set()
+    for root in roots:
+        if not root.exists():
+            continue
+        for path in root.rglob("scenario_config.json"):
+            resolved = path.resolve()
+            if resolved in seen_configs:
+                continue
+            seen_configs.add(resolved)
+            try:
+                config = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            for spec in config.get("objects", {}).values():
+                asset_id = spec.get("asset_metadata", {}).get("asset_id")
+                if asset_id:
+                    usage[asset_id] = usage.get(asset_id, 0) + 1
+    return usage
 
 
 def quat_from_euler_xyz(rx_deg: float, ry_deg: float, rz_deg: float) -> list[float]:
@@ -235,10 +328,10 @@ def asset_spec(name: str, asset: tuple[str, str, float, list[float], float], dyn
     }
 
 
-def scenario_config(label: str, asset_source: Any, asset_ids: list[str], rng: random.Random, focused_v2: bool = False) -> tuple[str, dict[str, Any]]:
+def scenario_config(label: str, asset_source: Any, asset_ids: list[str], rng: random.Random, focused_v2: bool = False, usage_counts: dict[str, int] | None = None) -> tuple[str, dict[str, Any]]:
     floor = {"type": "plane", "dynamic": False}
     if label == "free_fall":
-        a0 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.42, 0.66) if focused_v2 else (0.28, 0.55))
+        a0 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.42, 0.66) if focused_v2 else (0.28, 0.55), usage_counts=usage_counts)
         start_x = rng.uniform(-0.25, 0.25)
         start_y = rng.uniform(-0.12, 0.12)
         original_height = rng.uniform(0.82, 1.18)
@@ -253,7 +346,14 @@ def scenario_config(label: str, asset_source: Any, asset_ids: list[str], rng: ra
             "asset_0_angular_velocity": [rng.uniform(-2.5, 2.5) for _ in range(3)],
         }
     if label == "occlusion":
-        a0 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.42, 0.64) if focused_v2 else (0.34, 0.58))
+        a0 = choose_asset(
+            asset_source,
+            asset_ids,
+            rng,
+            target_extent=(0.56, 0.78) if focused_v2 else (0.34, 0.58),
+            min_face_ratio=0.35 if focused_v2 else 0.0,
+            usage_counts=usage_counts,
+        )
         object_extent = max(a0[3])
         object_scale = clamp(object_extent / REFERENCE_OCCLUSION_EXTENT, 0.65, 1.15)
         occluder_size = (
@@ -318,7 +418,7 @@ def scenario_config(label: str, asset_source: Any, asset_ids: list[str], rng: ra
             },
         }
     if label == "table_edge":
-        a0 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.50, 0.72) if focused_v2 else (0.28, 0.46))
+        a0 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.50, 0.72) if focused_v2 else (0.28, 0.46), usage_counts=usage_counts)
         size = a0[3]
         table_top_z = 0.68
         start_x = rng.uniform(0.15, 0.23) if focused_v2 else rng.uniform(0.50, 0.64)
@@ -338,8 +438,8 @@ def scenario_config(label: str, asset_source: Any, asset_ids: list[str], rng: ra
             "camera_target": [start_x + 0.28, 0.35 * start_y, 0.62],
         }
     if label == "support_contact":
-        a0 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.42, 0.60) if focused_v2 else (0.34, 0.54))
-        a1 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.46, 0.60) if focused_v2 else (0.26, 0.42), min_face_ratio=0.45 if focused_v2 else 0.0)
+        a0 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.42, 0.60) if focused_v2 else (0.34, 0.54), usage_counts=usage_counts)
+        a1 = choose_asset(asset_source, asset_ids, rng, target_extent=(0.46, 0.60) if focused_v2 else (0.26, 0.42), min_face_ratio=0.45 if focused_v2 else 0.0, usage_counts=usage_counts)
         base_x = rng.uniform(-0.04, 0.04)
         base_y = rng.uniform(-0.04, 0.04)
         top_x = base_x + rng.uniform(0.04, 0.18)
@@ -502,7 +602,7 @@ def run_pipeline_once(args: argparse.Namespace, sample_dir: Path, scenario: str,
     subprocess.run(cmd, check=True, env=env)
 
 
-def run_sample(args: argparse.Namespace, asset_source: Any, asset_ids: list[str], label: str, sample_idx: int) -> None:
+def run_sample(args: argparse.Namespace, asset_source: Any, asset_ids: list[str], label: str, sample_idx: int, usage_counts: dict[str, int]) -> None:
     sample_name = f"{label}_{sample_idx:06d}"
     sample_dir = args.output_root / sample_name
     if sample_dir.exists() and args.overwrite:
@@ -522,7 +622,8 @@ def run_sample(args: argparse.Namespace, asset_source: Any, asset_ids: list[str]
             sample_dir.mkdir(parents=True, exist_ok=True)
             print(f"Resampling {sample_name} occlusion trajectory after failed visibility/occlusion check", flush=True)
         rng = random.Random(args.seed + sample_idx + 1009 * resample_attempt)
-        scenario, cfg = scenario_config(label, asset_source, asset_ids, rng, args.focused_v2)
+        pending_usage = usage_counts.copy()
+        scenario, cfg = scenario_config(label, asset_source, asset_ids, rng, args.focused_v2, pending_usage)
         restitution = sample_range(rng, args.restitution_range)
         cfg["restitution"] = restitution
         cfg["friction"] = float(args.lateral_friction)
@@ -561,7 +662,7 @@ def run_sample(args: argparse.Namespace, asset_source: Any, asset_ids: list[str]
             run_pipeline_once(args, sample_dir, scenario, cfg_path, sample_idx, label, restitution,
                               camera_distance, camera_height, camera_azimuth, camera_target, frame_limit=1, skip_simulation=True)
             early_framed, early_coverage = focused_mask_quality(sample_dir, cfg, 1)
-            if not early_framed or early_coverage < min(args.min_focused_asset_coverage * 0.8, 0.04):
+            if not early_framed or early_coverage < args.min_focused_first_frame_coverage:
                 print(f"Rejecting {sample_name} before full render: first-frame coverage {100*early_coverage:.2f}%, framed={early_framed}", flush=True)
                 continue
             run_pipeline_once(args, sample_dir, scenario, cfg_path, sample_idx, label, restitution,
@@ -583,6 +684,8 @@ def run_sample(args: argparse.Namespace, asset_source: Any, asset_ids: list[str]
         if args.focused_v2:
             print(f"{sample_name}: minimum median asset coverage {100*coverage:.2f}%, all finite objects framed={framed}", flush=True)
         if framed and (not args.focused_v2 or coverage >= args.min_focused_asset_coverage) and (label != "occlusion" or occlusion_masks_have_transition(sample_dir)):
+            usage_counts.clear()
+            usage_counts.update(pending_usage)
             return
     if args.focused_v2:
         raise RuntimeError(f"{sample_name} failed full-sequence framing or occlusion checks after {resample_attempts} attempt(s)")
@@ -599,6 +702,7 @@ def main() -> None:
     asset_ids = filtered_asset_ids(asset_source, read_asset_allow_list(args.asset_id_file), args.max_assets)
     if not asset_ids:
         raise SystemExit("No GSO assets passed the configured filter.")
+    usage_counts = asset_usage_from_roots([args.output_root, *[root.expanduser().resolve() for root in args.asset_history_root]])
     planned = [(spec.label, spec.start_index + i) for spec in curriculum_specs() for i in range(spec.count)]
     if args.scenarios:
         allowed = set(args.scenarios)
@@ -607,6 +711,7 @@ def main() -> None:
         planned = planned[:args.limit]
     print(f"Output root: {args.output_root}")
     print(f"Using {len(asset_ids)} filtered GSO assets")
+    print(f"Avoiding {sum(1 for asset_id in usage_counts if asset_id in asset_ids)} previously used GSO assets when unused choices remain")
     print(f"Planned samples: {len(planned)}")
     if args.dry_run:
         for label, idx in planned[:20]:
@@ -614,7 +719,7 @@ def main() -> None:
         return
     for n, (label, idx) in enumerate(planned, start=1):
         print(f"[{n:03d}/{len(planned):03d}] {label}_{idx:06d}", flush=True)
-        run_sample(args, asset_source, asset_ids, label, idx)
+        run_sample(args, asset_source, asset_ids, label, idx, usage_counts)
 
 
 if __name__ == "__main__":

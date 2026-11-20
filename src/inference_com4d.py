@@ -23,12 +23,14 @@ from PIL import Image
 
 from src.utils.inference import (_gather_images, _gather_all_masks, _combine_masks, _resolve_repo_or_dir, _parse_id_string, build_pipeline, _invert_mask)
 from src.utils.super_resolution import run_rvrt_super_resolution
+from src.utils.inference_utils import field_to_mesh, hierarchical_extract_fields
 from src.models.transformers import PartFrameCrafterDiTModel
 from src.pipelines.pipeline_partcrafter import (
     PartCrafter3D4DInferencePipeline,
 )
 from src.utils.data_utils import get_colored_mesh_composition
 from src.utils.render_utils import (
+    compute_global_center_and_radius,
     export_renderings,
     load_camera_metadata,
     load_pred_to_gt_transform,
@@ -81,6 +83,153 @@ def _resize_mask_image(mask: Image.Image, image_size: int) -> Image.Image:
     if mask.size == target_size:
         return mask
     return mask.resize(target_size, Image.NEAREST)
+
+
+def _encode_gt_initial_dynamic_latents(
+    vae,
+    surface_path: Path,
+    part_groups: str,
+    *,
+    num_tokens: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    seed: int,
+    num_surface_points: int = 204800,
+) -> torch.Tensor:
+    """Encode grouped GT point-cloud parts as one initial latent per dynamic object."""
+    data = np.load(surface_path, allow_pickle=True).item()
+    parts = data.get("parts") if isinstance(data, dict) else None
+    if not isinstance(parts, list) or not parts:
+        raise ValueError(f"Expected an explicit 'parts' list in {surface_path}")
+
+    groups = []
+    for group_text in part_groups.split(","):
+        try:
+            indices = [int(value) for value in group_text.split("+")]
+        except ValueError as exc:
+            raise ValueError(
+                "GT part groups must look like '0+1,2,4' (comma separates objects, + combines parts)"
+            ) from exc
+        if not indices or any(index < 0 or index >= len(parts) for index in indices):
+            raise ValueError(f"Invalid GT part group {group_text!r}; surface has {len(parts)} parts")
+        xyz_list, normal_list = [], []
+        for index in indices:
+            part = parts[index]
+            xyz = np.asarray(part["surface_points"], dtype=np.float32)
+            normals = np.asarray(part["surface_normals"], dtype=np.float32)
+            if xyz.ndim != 2 or xyz.shape[1] != 3 or normals.shape != xyz.shape:
+                raise ValueError(f"Malformed surface points/normals at part {index} in {surface_path}")
+            xyz_list.append(xyz)
+            normal_list.append(normals)
+        xyz = np.concatenate(xyz_list, axis=0)
+        normals = np.concatenate(normal_list, axis=0)
+        if len(xyz) < num_surface_points:
+            raise ValueError(
+                f"GT group {group_text!r} has {len(xyz)} surface points; "
+                f"need at least {num_surface_points}"
+            )
+        rng = np.random.default_rng(seed + len(groups))
+        chosen = rng.choice(len(xyz), num_surface_points, replace=False)
+        surface = np.concatenate((xyz[chosen], normals[chosen]), axis=1)
+        groups.append(torch.from_numpy(surface))
+
+    point_batch = torch.stack(groups).to(device=device, dtype=dtype)
+    with torch.no_grad():
+        posterior = vae.encode(point_batch, num_tokens=num_tokens, seed=seed).latent_dist
+        latents = posterior.sample()
+    if latents.ndim != 3:
+        raise ValueError(f"Expected encoded GT latents shaped [objects,tokens,channels], got {tuple(latents.shape)}")
+    return latents
+
+
+def _load_precomputed_conditioning_latents(
+    latent_path: Path,
+    *,
+    expected_objects: int,
+    num_tokens: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Load precomputed TripoSG latents shaped [objects, tokens, channels]."""
+    values = np.load(latent_path, allow_pickle=False)
+    if values.ndim != 3:
+        raise ValueError(
+            f"Expected conditioning latents shaped [objects,tokens,channels] in {latent_path}, "
+            f"got {values.shape}"
+        )
+    if values.shape[0] != expected_objects or values.shape[1] != num_tokens:
+        raise ValueError(
+            f"Conditioning latent shape {values.shape} in {latent_path} does not match "
+            f"expected [{expected_objects},{num_tokens},channels]"
+        )
+    if not np.isfinite(values).all():
+        raise ValueError(f"Conditioning latents contain non-finite values: {latent_path}")
+    return torch.from_numpy(values).to(device=device, dtype=dtype)
+
+
+def _load_gt_initial_dynamic_meshes(mesh_path: Path, node_groups: str) -> List[trimesh.Trimesh]:
+    """Load and merge named GT mesh nodes, applying their scene-graph transforms."""
+    loaded = trimesh.load(mesh_path, force="scene", process=False)
+    if not isinstance(loaded, trimesh.Scene):
+        loaded = trimesh.Scene(loaded)
+    available = set(loaded.graph.nodes_geometry)
+    result: List[trimesh.Trimesh] = []
+    for group_text in node_groups.split(","):
+        names = [name.strip() for name in group_text.split("+") if name.strip()]
+        if not names:
+            raise ValueError("GT mesh node groups must be comma-separated; use '+' to merge nodes")
+        missing = [name for name in names if name not in available]
+        if missing:
+            raise ValueError(f"GT mesh nodes not found in {mesh_path}: {missing}; available: {sorted(available)}")
+        meshes = []
+        for name in names:
+            transform, geometry_name = loaded.graph.get(name)
+            mesh = loaded.geometry[geometry_name].copy()
+            mesh.apply_transform(transform)
+            if len(mesh.vertices) == 0 or len(mesh.faces) == 0:
+                raise ValueError(f"GT mesh node {name!r} in {mesh_path} has no faces")
+            meshes.append(mesh)
+        result.append(trimesh.util.concatenate(meshes) if len(meshes) > 1 else meshes[0])
+    return result
+
+
+def _decode_latent_meshes_for_gif(
+    vae,
+    latents: Optional[torch.Tensor],
+    *,
+    device: torch.device,
+    dense_depth: int,
+    hierarchical_depth: int,
+) -> Optional[List[Optional[trimesh.Trimesh]]]:
+    """Decode supplied GT-conditioned latents to meshes for visualization."""
+    if latents is None or latents.numel() == 0:
+        return None
+    dtype = next(vae.parameters()).dtype
+    output: List[Optional[trimesh.Trimesh]] = []
+    bounds = (-1.005, -1.005, -1.005, 1.005, 1.005, 1.005)
+    for index, latent in enumerate(latents):
+        latent = latent.to(device=device, dtype=dtype)
+        geometric_func = lambda points, z=latent: vae.decode(z.unsqueeze(0), sampled_points=points).sample
+        try:
+            field = hierarchical_extract_fields(
+                geometric_func,
+                device,
+                dtype=dtype,
+                bounds=bounds,
+                dense_octree_depth=dense_depth,
+                hierarchical_octree_depth=hierarchical_depth,
+                max_num_expanded_coords=1e8,
+            )
+            mesh = field_to_mesh(field, bounds=bounds, octree_depth=hierarchical_depth, device=device)
+            if len(mesh.vertices) == 0 or len(mesh.faces) == 0:
+                print(f"Warning: latent-decoded GIF mesh {index} is empty")
+                output.append(None)
+            else:
+                output.append(mesh)
+        except Exception as exc:
+            print(f"Warning: failed to decode GT-conditioned GIF mesh {index}: {exc}")
+            output.append(None)
+    return output
 
 
 def _discover_dynamic_object_ids(masks_dir: Optional[Path], count: int) -> List[int]:
@@ -139,9 +288,11 @@ def _scene_bounds_from_meshes(meshes: List) -> Optional[np.ndarray]:
 
 def _set_mesh_rgba(mesh: trimesh.Trimesh, rgba: tuple[int, int, int, int]) -> trimesh.Trimesh:
     mesh = mesh.copy()
+    color = np.asarray(rgba, dtype=np.uint8)
     mesh.visual = trimesh.visual.ColorVisuals(
         mesh=mesh,
-        vertex_colors=np.asarray(rgba, dtype=np.uint8),
+        vertex_colors=np.tile(color, (len(mesh.vertices), 1)),
+        face_colors=np.tile(color, (len(mesh.faces), 1)),
     )
     return mesh
 
@@ -322,6 +473,23 @@ def _render_room_augmented_animations(
         "bg_color": (255, 255, 255, 255),
         **_gt_camera_render_overrides(args),
     }
+    reference_dir = getattr(args, "room_camera_reference_dir", None)
+    if reference_dir is not None:
+        reference_dir = Path(reference_dir).expanduser().resolve()
+        reference_paths = sorted((reference_dir / "dynamic").glob("dynamic_scene_frame_*.glb"))
+        if not reference_paths:
+            raise FileNotFoundError(
+                f"No dynamic_scene_frame_*.glb files found for room camera reference: {reference_dir}"
+            )
+        reference_scenes = [trimesh.load(path, force="scene", process=False) for path in reference_paths]
+        reference_center, reference_radius = compute_global_center_and_radius(reference_scenes)
+        render_kwargs["camera_center_override"] = reference_center
+        # Match the standard fixed-camera renderer's default fit_scale=2.
+        render_kwargs["camera_distance_override"] = 2.0 * reference_radius
+        print(
+            "Room animation camera matched to "
+            f"{reference_dir}: center={reference_center.tolist()}, distance={2.0 * reference_radius:.6g}"
+        )
     scene_frames = render_sequence_fixed_camera(scenes, **render_kwargs)
     scene_images = [_to_pil_rgb(frame).resize(target_size, Image.LANCZOS) for frame in scene_frames]
 
@@ -593,6 +761,66 @@ def main():
         help="Number of dynamic object parts to reconstruct",
     )
     parser.add_argument(
+        "--gt-initial-dynamic-surface",
+        type=Path,
+        default=None,
+        help="Optional .npy surface record whose grouped GT parts initialize dynamic-stage history latents.",
+    )
+    parser.add_argument(
+        "--initial-dynamic-latents",
+        type=Path,
+        default=None,
+        help="Optional precomputed TripoSG latent array [dynamic_objects,tokens,channels] for initial dynamic history.",
+    )
+    parser.add_argument(
+        "--gt-initial-dynamic-part-groups",
+        type=str,
+        default=None,
+        help="Comma-separated GT surface-part groups in dynamic-mask order; use '+' to merge parts, e.g. '0+1,2,4'.",
+    )
+    parser.add_argument(
+        "--gt-initial-dynamic-mesh",
+        type=Path,
+        default=None,
+        help="GT GLB used to select dynamic objects for frame zero; default mesh geometry is decoded from supplied latents.",
+    )
+    parser.add_argument(
+        "--gt-initial-dynamic-mesh-node-groups",
+        type=str,
+        default=None,
+        help="Comma-separated GT GLB node groups in dynamic-mask order; '+' merges nodes.",
+    )
+    parser.add_argument(
+        "--gt-static-context-mesh",
+        type=Path,
+        default=None,
+        help="GT GLB used to select static objects; default mesh geometry is decoded from supplied latents.",
+    )
+    parser.add_argument(
+        "--gt-static-context-mesh-node-groups",
+        type=str,
+        default=None,
+        help="Comma-separated GT GLB node groups in static scene-part order; '+' merges nodes.",
+    )
+    parser.add_argument(
+        "--gt-static-context-surface",
+        type=Path,
+        default=None,
+        help="Optional .npy surface record used to encode GT static context latents for dynamic-stage conditioning.",
+    )
+    parser.add_argument(
+        "--static-context-latents",
+        type=Path,
+        default=None,
+        help="Optional precomputed TripoSG latent array [static_objects,tokens,channels] for scene context.",
+    )
+    parser.add_argument(
+        "--gt-static-context-part-groups",
+        type=str,
+        default=None,
+        help="Comma-separated GT surface-part groups in static scene-part order; '+' merges parts.",
+    )
+    parser.add_argument(
         "--scene_block_size",
         type=int,
         default=1,
@@ -631,6 +859,12 @@ def main():
         default=8,
         help="Autoregressive block size for dynamic stage",
     )
+    parser.add_argument("--rigid_canonical_inference", action=argparse.BooleanOptionalAction, default=False, help="Infer one canonical dynamic-rigid mesh and a pose per frame.")
+    parser.add_argument("--rigid_canonical_fusion_frames", type=int, default=8, help="Uniformly spaced frames used for canonical shape fusion.")
+    parser.add_argument("--rigid_canonical_tokens_per_frame", type=int, default=256, help="DINO tokens retained from each canonical fusion frame.")
+    parser.add_argument("--rigid_canonical_pose_block_size", type=int, default=8, help="Temporal block size for frame-pose denoising.")
+    parser.add_argument("--rigid_canonical_visibility_floor", type=float, default=0.05, help="Minimum visible-area weight in canonical fusion.")
+    parser.add_argument("--rigid_canonical_guidance", type=float, default=1.0, help="CFG scale for canonical and pose latent denoising; 1 disables CFG.")
     parser.add_argument(
         "--history_mode",
         type=str,
@@ -654,6 +888,15 @@ def main():
         "--animation",
         action="store_true",
         help="Export animated GIF with reconstructed scene",
+    )
+    parser.add_argument(
+        "--gif-use-latent-decoded-conditioning",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Use VAE-decoded conditioning latents for frame-zero/static meshes and rendered previews. "
+            "Use --no-gif-use-latent-decoded-conditioning to preserve literal GT meshes."
+        ),
     )
     parser.add_argument(
         "--animation_fps",
@@ -879,6 +1122,15 @@ def main():
         help="Optional room_layout_aux_head.pt path. If omitted, infer from --transformer_dir parents.",
     )
     parser.add_argument(
+        "--room-camera-reference-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Prediction export directory whose dynamic/dynamic_scene_frame_*.glb bounds define "
+            "the camera center and distance for room-augmented top-level animations."
+        ),
+    )
+    parser.add_argument(
         "--room_layout_hidden_dim",
         type=int,
         default=256,
@@ -947,6 +1199,12 @@ def main():
             "scene_num_parts": "scene_num_parts",
             "dynamic_num_parts": "dynamic_num_parts",
             "dynamic_ar_block_size": "dynamic_ar_block_size",
+            "rigid_canonical_inference": "rigid_canonical_inference",
+            "rigid_canonical_fusion_frames": "rigid_canonical_fusion_frames",
+            "rigid_canonical_tokens_per_frame": "rigid_canonical_tokens_per_frame",
+            "rigid_canonical_pose_block_size": "rigid_canonical_pose_block_size",
+            "rigid_canonical_visibility_floor": "rigid_canonical_visibility_floor",
+            "rigid_canonical_guidance": "rigid_canonical_guidance",
             "scene_block_size": "scene_block_size",
             "scene_ar_block_size": "scene_block_size",
             "scene_guidance": "scene_guidance",
@@ -1012,6 +1270,14 @@ def main():
         parser.error("--frame_stride must be a positive integer")
     if args.image_size <= 0:
         parser.error("--image_size must be a positive integer")
+    if args.rigid_canonical_fusion_frames <= 0 or args.rigid_canonical_pose_block_size <= 0:
+        parser.error("Rigid-canonical frame counts must be positive")
+    if args.rigid_canonical_tokens_per_frame <= 0:
+        parser.error("--rigid_canonical_tokens_per_frame must be positive")
+    if not 0.0 <= args.rigid_canonical_visibility_floor <= 1.0:
+        parser.error("--rigid_canonical_visibility_floor must be in [0, 1]")
+    if args.rigid_canonical_guidance < 1.0:
+        parser.error("--rigid_canonical_guidance must be at least 1")
     if args.super_resolution and not args.rvrt_repo:
         parser.error("--rvrt_repo is required when --super_resolution is enabled")
     if any(value < 0 for value in [*args.rvrt_tile, *args.rvrt_tile_overlap]):
@@ -1020,6 +1286,26 @@ def main():
         parser.error("--room_alpha must be in [0, 1]")
     if args.gt_orbit_frames <= 0:
         parser.error("--gt-orbit-frames must be positive")
+    if (args.gt_initial_dynamic_surface is None) != (args.gt_initial_dynamic_part_groups is None):
+        parser.error("--gt-initial-dynamic-surface and --gt-initial-dynamic-part-groups must be passed together")
+    if args.gt_initial_dynamic_surface is not None and args.initial_dynamic_latents is not None:
+        parser.error("Pass either --gt-initial-dynamic-surface or --initial-dynamic-latents, not both")
+    if (args.gt_initial_dynamic_mesh is None) != (args.gt_initial_dynamic_mesh_node_groups is None):
+        parser.error("--gt-initial-dynamic-mesh and --gt-initial-dynamic-mesh-node-groups must be passed together")
+    if (args.gt_static_context_mesh is None) != (args.gt_static_context_mesh_node_groups is None):
+        parser.error("--gt-static-context-mesh and --gt-static-context-mesh-node-groups must be passed together")
+    if (args.gt_static_context_surface is None) != (args.gt_static_context_part_groups is None):
+        parser.error("--gt-static-context-surface and --gt-static-context-part-groups must be passed together")
+    if args.gt_static_context_surface is not None and args.static_context_latents is not None:
+        parser.error("Pass either --gt-static-context-surface or --static-context-latents, not both")
+    if args.gt_static_context_surface is not None and args.gt_static_context_mesh is None:
+        parser.error("GT static context latent conditioning also requires --gt-static-context-mesh and its node groups")
+    if (args.gt_static_context_surface is not None or args.static_context_latents is not None) and args.gt_static_context_mesh is None:
+        parser.error("Static context latent conditioning also requires --gt-static-context-mesh and its node groups")
+    if args.gt_initial_dynamic_mesh is not None and (
+        args.gt_initial_dynamic_surface is None and args.initial_dynamic_latents is None
+    ):
+        parser.error("Frame-zero mesh copying requires initial dynamic latent conditioning for later-frame history")
     if not 0.0 <= args.gt_prediction_overlay_alpha <= 1.0:
         parser.error("--gt-prediction-overlay-alpha must be in [0, 1]")
     if args.room_extent_min <= 0.0 or args.room_extent_max <= 0.0 or args.room_extent_max < args.room_extent_min:
@@ -1188,6 +1474,141 @@ def main():
     )
     pipe.set_progress_bar_config(disable=False)
 
+    gt_initial_dynamic_latents = None
+    gt_initial_dynamic_meshes = None
+    gt_static_context_meshes = None
+    gt_static_context_latents = None
+    if args.initial_dynamic_latents is not None:
+        gt_initial_dynamic_latents = _load_precomputed_conditioning_latents(
+            args.initial_dynamic_latents.expanduser().resolve(),
+            expected_objects=dynamic_num_parts,
+            num_tokens=args.num_tokens,
+            device=device,
+            dtype=next(pipe.vae.parameters()).dtype,
+        )
+        print(
+            "Using precomputed SAM3D TripoSG latents as dynamic history context: "
+            f"{args.initial_dynamic_latents} shape={tuple(gt_initial_dynamic_latents.shape)}"
+        )
+    elif args.gt_initial_dynamic_surface is not None:
+        vae_dtype = next(pipe.vae.parameters()).dtype
+        gt_initial_dynamic_latents = _encode_gt_initial_dynamic_latents(
+            pipe.vae,
+            args.gt_initial_dynamic_surface.expanduser().resolve(),
+            args.gt_initial_dynamic_part_groups,
+            num_tokens=args.num_tokens,
+            device=device,
+            dtype=vae_dtype,
+            seed=args.seed,
+        )
+        if gt_initial_dynamic_latents.shape[0] != dynamic_num_parts:
+            raise ValueError(
+                f"Encoded {gt_initial_dynamic_latents.shape[0]} GT dynamic latents, "
+                f"but inference expects {dynamic_num_parts} dynamic objects"
+            )
+        print(
+            "Using GT first-frame point-cloud latents as dynamic history context: "
+            f"{args.gt_initial_dynamic_surface} groups={args.gt_initial_dynamic_part_groups} "
+            f"shape={tuple(gt_initial_dynamic_latents.shape)}"
+        )
+    if args.gt_initial_dynamic_mesh is not None:
+        gt_initial_dynamic_meshes = _load_gt_initial_dynamic_meshes(
+            args.gt_initial_dynamic_mesh.expanduser().resolve(),
+            args.gt_initial_dynamic_mesh_node_groups,
+        )
+        if len(gt_initial_dynamic_meshes) != dynamic_num_parts:
+            raise ValueError(
+                f"Loaded {len(gt_initial_dynamic_meshes)} GT frame-zero meshes, "
+                f"but inference expects {dynamic_num_parts} dynamic objects"
+            )
+        print(
+            f"Validated {len(gt_initial_dynamic_meshes)} dynamic object mesh group(s) from "
+            f"{args.gt_initial_dynamic_mesh}"
+        )
+    if args.gt_static_context_mesh is not None:
+        gt_static_context_meshes = _load_gt_initial_dynamic_meshes(
+            args.gt_static_context_mesh.expanduser().resolve(),
+            args.gt_static_context_mesh_node_groups,
+        )
+        if len(gt_static_context_meshes) != scene_num_parts:
+            raise ValueError(
+                f"Loaded {len(gt_static_context_meshes)} GT static context meshes, "
+                f"but inference expects {scene_num_parts} scene parts"
+            )
+        print(
+            f"Validated {len(gt_static_context_meshes)} static context mesh group(s) from "
+            f"{args.gt_static_context_mesh}"
+        )
+    if args.static_context_latents is not None:
+        gt_static_context_latents = _load_precomputed_conditioning_latents(
+            args.static_context_latents.expanduser().resolve(),
+            expected_objects=scene_num_parts,
+            num_tokens=args.num_tokens,
+            device=device,
+            dtype=next(pipe.vae.parameters()).dtype,
+        )
+        print(
+            "Using precomputed SAM3D TripoSG latents as static context: "
+            f"{args.static_context_latents} shape={tuple(gt_static_context_latents.shape)}"
+        )
+    elif args.gt_static_context_surface is not None:
+        vae_dtype = next(pipe.vae.parameters()).dtype
+        gt_static_context_latents = _encode_gt_initial_dynamic_latents(
+            pipe.vae,
+            args.gt_static_context_surface.expanduser().resolve(),
+            args.gt_static_context_part_groups,
+            num_tokens=args.num_tokens,
+            device=device,
+            dtype=vae_dtype,
+            seed=args.seed,
+        )
+        if gt_static_context_latents.shape[0] != scene_num_parts:
+            raise ValueError(
+                f"Encoded {gt_static_context_latents.shape[0]} GT static context latents, "
+                f"but inference expects {scene_num_parts} scene parts"
+            )
+        print(
+            "Using GT static context latents as dynamic-stage scene context: "
+            f"{args.gt_static_context_surface} groups={args.gt_static_context_part_groups} "
+            f"shape={tuple(gt_static_context_latents.shape)}"
+        )
+
+    decoded_dynamic_condition = None
+    decoded_static_condition = None
+    use_decoded_condition_meshes = bool(args.gif_use_latent_decoded_conditioning)
+    if use_decoded_condition_meshes:
+        pipe.vae.set_flash_decoder()
+        if gt_initial_dynamic_meshes is not None and gt_initial_dynamic_latents is not None:
+            decoded_dynamic_condition = _decode_latent_meshes_for_gif(
+                pipe.vae,
+                gt_initial_dynamic_latents,
+                device=device,
+                dense_depth=args.mesh_dense_depth,
+                hierarchical_depth=args.mesh_hierarchical_depth,
+            )
+            if decoded_dynamic_condition is None or any(mesh is None for mesh in decoded_dynamic_condition):
+                raise RuntimeError(
+                    "Could not decode every dynamic conditioning latent into a mesh; "
+                    "refusing to mix latent-space conditioning with raw SAM3D frame-zero meshes."
+                )
+            gt_initial_dynamic_meshes = decoded_dynamic_condition
+            print("Using decoded dynamic conditioning latents as dynamic frame-zero meshes")
+        if gt_static_context_meshes is not None and gt_static_context_latents is not None:
+            decoded_static_condition = _decode_latent_meshes_for_gif(
+                pipe.vae,
+                gt_static_context_latents,
+                device=device,
+                dense_depth=args.mesh_dense_depth,
+                hierarchical_depth=args.mesh_hierarchical_depth,
+            )
+            if decoded_static_condition is None or any(mesh is None for mesh in decoded_static_condition):
+                raise RuntimeError(
+                    "Could not decode every static conditioning latent into a mesh; "
+                    "refusing to mix latent-space conditioning with raw SAM3D static meshes."
+                )
+            gt_static_context_meshes = decoded_static_condition
+            print("Using decoded static conditioning latents as static scene meshes")
+
     room_layout_aux_path = Path(args.room_layout_aux_path) if args.room_layout_aux_path else _auto_room_aux_path(transformer_dir)
     room_layout_head = None
     if args.render_predicted_room:
@@ -1212,6 +1633,14 @@ def main():
     animation_path = None
     if args.animation:
         animation_path = str(export_dir / "animation.gif")
+    use_gt_latent_gif_preview = bool(
+        use_decoded_condition_meshes
+        and (args.animation or args.room_augment_animations or args.render_predicted_room_gifs)
+        and (gt_initial_dynamic_latents is not None or gt_static_context_latents is not None)
+    )
+    # Defer GIF rendering so the scene preview uses the same decoded conditioning
+    # meshes that are supplied to inference and exported for frame zero/static context.
+    pipeline_animation_path = None if use_gt_latent_gif_preview else animation_path
 
     render_kwargs = {
         "image_size": (args.render_size, args.render_size),
@@ -1232,7 +1661,7 @@ def main():
 
     try:
         with open(export_dir / "args.json", "w") as f:
-            json.dump(vars(args), f, indent=2, sort_keys=True)
+            json.dump(vars(args), f, indent=2, sort_keys=True, default=str)
         with open(export_dir / "cmd.txt", "w") as f:
             f.write(" ".join(sys.argv) + "\n")
         script_path = os.path.abspath(__file__)
@@ -1266,7 +1695,7 @@ def main():
         history_renoise_sigma=args.history_renoise_sigma,
         history_soft_alpha=args.history_soft_alpha,
         history_mode=args.history_mode,
-        animation_path=animation_path,
+        animation_path=pipeline_animation_path,
         animation_fps=args.animation_fps,
         insert_rotation_every=args.insert_rotation_every,
         render_kwargs=render_kwargs,
@@ -1274,6 +1703,11 @@ def main():
         dynamic_attention_ids=dynamic_attn_ids,
         scene_num_parts=scene_num_parts,
         dynamic_num_parts=dynamic_num_parts,
+        initial_dynamic_latents=gt_initial_dynamic_latents,
+        initial_dynamic_latents_as_frame_zero=gt_initial_dynamic_meshes is not None,
+        initial_dynamic_meshes=gt_initial_dynamic_meshes,
+        initial_static_context_meshes=gt_static_context_meshes,
+        initial_static_context_latents=gt_static_context_latents,
         scene_block_size=args.scene_block_size,
         prevent_collisions=args.prevent_collisions,
         first_frame_index=args.first_frame_index,
@@ -1288,7 +1722,38 @@ def main():
         mesh_hierarchical_depth=args.mesh_hierarchical_depth,
         strict_static_mask_condition=args.strict_static_mask_condition,
         strict_dynamic_spatial_condition=args.strict_dynamic_spatial_condition,
+        rigid_canonical_inference=args.rigid_canonical_inference,
+        rigid_canonical_fusion_frames=args.rigid_canonical_fusion_frames,
+        rigid_canonical_tokens_per_frame=args.rigid_canonical_tokens_per_frame,
+        rigid_canonical_pose_block_size=args.rigid_canonical_pose_block_size,
+        rigid_canonical_visibility_floor=args.rigid_canonical_visibility_floor,
+        rigid_canonical_guidance_scale=args.rigid_canonical_guidance,
     )
+
+    gif_preview_scene_meshes = list(getattr(result, "scene_meshes", None) or [])
+    gif_preview_static_meshes_per_frame = [list(parts or []) for parts in (getattr(result, "static_meshes_per_frame", None) or [])]
+    gif_preview_dynamic_meshes = [list(parts or []) for parts in (getattr(result, "dynamic_meshes", None) or [])]
+    if use_gt_latent_gif_preview:
+        if decoded_dynamic_condition is not None and gif_preview_dynamic_meshes:
+            gif_preview_dynamic_meshes[0] = list(decoded_dynamic_condition)
+        if decoded_static_condition is not None:
+            gif_preview_scene_meshes = list(decoded_static_condition)
+            gif_preview_static_meshes_per_frame = [
+                list(decoded_static_condition) for _ in range(len(gif_preview_dynamic_meshes))
+            ]
+
+    if use_gt_latent_gif_preview and animation_path is not None:
+        result.animation_path = pipe._render_animation(
+            gif_preview_scene_meshes,
+            gif_preview_static_meshes_per_frame,
+            gif_preview_dynamic_meshes,
+            animation_path,
+            args.animation_fps,
+            args.insert_rotation_every,
+            render_kwargs,
+            frames_for_pipeline,
+        )
+
     scene_dir = export_dir / "scene"
     dynamic_dir = export_dir / "dynamic"
     scene_dir.mkdir(exist_ok=True)
@@ -1336,6 +1801,59 @@ def main():
             default=0,
         )
         dynamic_object_ids = _discover_dynamic_object_ids(masks_dir, max_dynamic_objects)
+        canonical_meshes = getattr(result, "canonical_dynamic_meshes", None) or []
+        if canonical_meshes:
+            canonical_dir = dynamic_dir / "canonical"
+            canonical_dir.mkdir(exist_ok=True)
+            for part_idx, mesh in enumerate(canonical_meshes):
+                if mesh is None:
+                    continue
+                object_id = dynamic_object_ids[part_idx] if part_idx < len(dynamic_object_ids) else (part_idx + 1)
+                mesh.export(canonical_dir / f"object_{object_id:03d}.glb")
+
+        predicted_poses = getattr(result, "object_poses", None)
+        raw_predicted_poses = getattr(result, "raw_object_poses", None)
+        predicted_kinematics = getattr(result, "object_kinematics", None)
+        if predicted_poses is not None:
+            translation = predicted_poses.translation.detach().float().cpu().tolist()
+            rotation = predicted_poses.rotation.detach().float().cpu().tolist()
+            scale = predicted_poses.scale.detach().float().cpu().tolist() if predicted_poses.scale is not None else None
+            raw_translation = raw_predicted_poses.translation.detach().float().cpu().tolist() if raw_predicted_poses is not None else None
+            raw_rotation = raw_predicted_poses.rotation.detach().float().cpu().tolist() if raw_predicted_poses is not None else None
+            linear_velocity = predicted_kinematics.linear_velocity.detach().float().cpu().tolist() if predicted_kinematics is not None else None
+            angular_velocity = predicted_kinematics.angular_velocity.detach().float().cpu().tolist() if predicted_kinematics is not None else None
+            trajectory = {
+                "convention": "object_to_world; translation xyz; quaternion xyzw; uniform scale",
+                "motion_type": "dynamic-rigid",
+                "canonical_frame_indices": getattr(result, "canonical_frame_indices", None),
+                "canonical_source_frame_indices": [
+                    selected_indices[index] for index in (getattr(result, "canonical_frame_indices", None) or [])
+                ],
+                "frames": [],
+            }
+            for frame_idx in range(len(translation)):
+                objects = []
+                for part_idx in range(len(translation[frame_idx])):
+                    object_id = dynamic_object_ids[part_idx] if part_idx < len(dynamic_object_ids) else (part_idx + 1)
+                    item = {
+                        "object_id": object_id,
+                        "translation": translation[frame_idx][part_idx],
+                        "quaternion_xyzw": rotation[frame_idx][part_idx],
+                        "raw_absolute_translation": raw_translation[frame_idx][part_idx] if raw_translation is not None else None,
+                        "raw_absolute_quaternion_xyzw": raw_rotation[frame_idx][part_idx] if raw_rotation is not None else None,
+                        "linear_velocity": linear_velocity[frame_idx][part_idx] if linear_velocity is not None else None,
+                        "angular_velocity": angular_velocity[frame_idx][part_idx] if angular_velocity is not None else None,
+                    }
+                    if scale is not None:
+                        item["scale"] = scale[frame_idx][part_idx][0]
+                    objects.append(item)
+                trajectory["frames"].append({
+                    "frame_index": frame_idx,
+                    "source_frame_index": selected_indices[frame_idx],
+                    "objects": objects,
+                })
+            with (dynamic_dir / "rigid_pose_trajectory.json").open("w", encoding="utf-8") as handle:
+                json.dump(trajectory, handle, indent=2)
         for frame_idx, frame_meshes in enumerate(result.dynamic_meshes):
             if not frame_meshes:
                 continue
@@ -1360,8 +1878,80 @@ def main():
             except Exception as exc:
                 print(f"Warning: failed to export dynamic composite for frame {frame_idx}: {exc}")
 
+    gif_preview_frame_mesh_exports: dict[int, List] = {}
+    if use_gt_latent_gif_preview:
+        gif_preview_dynamic_dir = export_dir / "gif_preview" / "dynamic"
+        gif_preview_dynamic_dir.mkdir(parents=True, exist_ok=True)
+        preview_frame_count = max(
+            len(gif_preview_static_meshes_per_frame),
+            len(gif_preview_dynamic_meshes),
+        )
+        for frame_idx in range(preview_frame_count):
+            static_parts = (
+                gif_preview_static_meshes_per_frame[frame_idx]
+                if frame_idx < len(gif_preview_static_meshes_per_frame)
+                else gif_preview_scene_meshes
+            )
+            dynamic_parts = (
+                gif_preview_dynamic_meshes[frame_idx]
+                if frame_idx < len(gif_preview_dynamic_meshes)
+                else []
+            )
+            combined_input = [mesh for mesh in [*static_parts, *dynamic_parts] if mesh is not None]
+            if not combined_input:
+                continue
+            try:
+                combined = get_colored_mesh_composition(combined_input, is_random=False)
+                if combined is not None:
+                    combined.export(gif_preview_dynamic_dir / f"dynamic_scene_frame_{frame_idx:03d}.glb")
+                    gif_preview_frame_mesh_exports[frame_idx] = combined_input
+            except Exception as exc:
+                print(f"Warning: failed to export latent-decoded GIF preview frame {frame_idx}: {exc}")
+        print(f"Wrote {len(gif_preview_frame_mesh_exports)} latent-decoded GIF preview frame(s) under {export_dir / 'gif_preview'}")
+        if animation_path is not None and gif_preview_frame_mesh_exports:
+            preview_scenes = []
+            for frame_idx in sorted(gif_preview_frame_mesh_exports):
+                preview_scene = get_colored_mesh_composition(
+                    gif_preview_frame_mesh_exports[frame_idx], is_random=False
+                )
+                if preview_scene is not None:
+                    preview_scenes.append(preview_scene)
+            if preview_scenes:
+                scene_only_frames = render_sequence_fixed_camera(preview_scenes, **render_kwargs)
+                export_renderings(
+                    scene_only_frames,
+                    str(export_dir / "animation_scene.gif"),
+                    fps=int(args.animation_fps),
+                )
+                print(
+                    "Wrote scene-only animation from decoded conditioning and predicted dynamic meshes to "
+                    f"{export_dir / 'animation_scene.gif'}"
+                )
+        first_preview_parts = gif_preview_frame_mesh_exports.get(0)
+        if first_preview_parts:
+            try:
+                first_preview_scene = get_colored_mesh_composition(first_preview_parts, is_random=False)
+                if first_preview_scene is not None:
+                    rotating_frames = render_views_around_mesh(
+                        first_preview_scene,
+                        num_views=int(args.predicted_room_num_views),
+                        radius=float(args.predicted_room_camera_radius),
+                        image_size=(int(args.render_size), int(args.render_size)),
+                        light_intensity=5.0,
+                        bg_color=(255, 255, 255, 255),
+                    )
+                    export_renderings(
+                        rotating_frames,
+                        str(export_dir / "placement_rotating_view.gif"),
+                        fps=int(args.animation_fps),
+                    )
+                    print(f"Wrote latent-decoded rotating preview to {export_dir / 'placement_rotating_view.gif'}")
+            except Exception as exc:
+                print(f"Warning: failed to render latent-decoded rotating preview: {exc}")
+
     if args.render_predicted_room:
-        room_source_meshes = scene_static_meshes or scene_meshes
+        preview_scene_meshes = [mesh for mesh in gif_preview_scene_meshes if mesh is not None]
+        room_source_meshes = preview_scene_meshes or scene_static_meshes or scene_meshes
         room_result = _predict_room_shell(result, room_source_meshes, room_layout_head, args, device)
         if room_result is None:
             print("Warning: could not export predicted room shell because generated scene bounds were unavailable.")
@@ -1409,7 +1999,9 @@ def main():
             room_dynamic_scenes_for_render: List[trimesh.Scene] = []
             for frame_idx, frame_mesh_exports in dynamic_frame_mesh_exports.items():
                 try:
-                    combined_input = (scene_static_meshes + frame_mesh_exports) if scene_static_meshes else frame_mesh_exports
+                    combined_input = gif_preview_frame_mesh_exports.get(frame_idx)
+                    if combined_input is None:
+                        combined_input = (scene_static_meshes + frame_mesh_exports) if scene_static_meshes else frame_mesh_exports
                     frame_with_room = _combine_with_room_shell(combined_input, room_shell)
                     frame_with_room.export(room_dynamic_dir / f"dynamic_scene_frame_{frame_idx:03d}.glb")
                     room_dynamic_scenes_for_render.append(frame_with_room)
@@ -1446,7 +2038,7 @@ def main():
 
     try:
         with open(export_dir / "args.json", "w") as f:
-            json.dump(vars(args), f, indent=2, sort_keys=True)
+            json.dump(vars(args), f, indent=2, sort_keys=True, default=str)
         with open(export_dir / "cmd.txt", "w") as f:
             f.write(" ".join(sys.argv) + "\n")
         script_path = os.path.abspath(__file__)

@@ -17,6 +17,7 @@ from tqdm import tqdm
 
 from src.utils.data_utils import load_surface, load_surfaces
 from src.datasets.local_cache import prefetch_data_configs, resolve_path
+from src.datasets.packing import pack_configs
 
 ROOM_GEOMETRY_KEYS = (
     "house_id",
@@ -468,40 +469,8 @@ class BatchedObjaversePartDataset(ObjaversePartDataset):
         self.data_configs = self._get_batched_configs(dropped_data_configs, batch_size)
     
     def _get_batched_configs(self, data_configs, batch_size):
-        batched_data_configs = []
-        num_data_configs = len(data_configs)
-        progress_bar = tqdm(
-            range(len(data_configs)),
-            desc="Batching Dataset",
-            ncols=125,
-            disable=not self.is_main_process,
-        )
-        while len(data_configs) > 0:
-            temp_batch = []
-            temp_num_parts = 0
-            unchosen_configs = []
-            while temp_num_parts < batch_size and len(data_configs) > 0:
-                config = data_configs.pop() # pop the last config
-                num_parts = config['num_parts']
-                if temp_num_parts + num_parts <= batch_size:
-                    temp_batch.append(config)
-                    temp_num_parts += num_parts
-                    progress_bar.update(1)
-                else:
-                    unchosen_configs.append(config) # add back to the end
-            data_configs = data_configs + unchosen_configs # concat the unchosen configs
-            if temp_num_parts == batch_size:
-                # Successfully get a batch
-                if len(temp_batch) < batch_size:
-                    # pad the batch
-                    temp_batch += [{}] * (batch_size - len(temp_batch))
-                batched_data_configs += temp_batch
-                # Else, the code enters here because len(data_configs) == 0
-                # which means in the left data_configs, there are no enough 
-                # "suitable" configs to form a batch. 
-                # Thus, drop the uncompleted batch.
-        progress_bar.close()
-        return batched_data_configs
+        packed, self.packing_stats = pack_configs(data_configs, batch_size)
+        return packed
         
     def __getitem__(self, idx: int):
         data_config = self.data_configs[idx]
@@ -518,8 +487,8 @@ class BatchedObjaversePartDataset(ObjaversePartDataset):
         images = torch.cat([data['images'] for data in samples], dim=0) # [N, H, W, 3]
         surfaces = torch.cat([data['part_surfaces'] for data in samples], dim=0) # [N, P, 6]
         num_parts = torch.LongTensor([data['part_surfaces'].shape[0] for data in samples])
-        assert images.shape[0] == surfaces.shape[0] == num_parts.sum() == self.batch_size, \
-            f"Batch size mismatch: {images.shape[0]} != {surfaces.shape[0]} != {num_parts.sum()} != {self.batch_size}"
+        assert images.shape[0] == surfaces.shape[0] == num_parts.sum() and 0 < images.shape[0] <= self.batch_size, \
+            f"Batch size mismatch: {images.shape[0]} != {surfaces.shape[0]} != {num_parts.sum()} (budget {self.batch_size})"
         
         batch = {
             "images": images,
@@ -716,40 +685,8 @@ class BatchedObjaversePartDatasetOriginal(ObjaversePartDatasetOriginal):
         self.data_configs = self._get_batched_configs(dropped_data_configs, batch_size)
     
     def _get_batched_configs(self, data_configs, batch_size):
-        batched_data_configs = []
-        num_data_configs = len(data_configs)
-        progress_bar = tqdm(
-            range(len(data_configs)),
-            desc="Batching Dataset",
-            ncols=125,
-            disable=not self.is_main_process,
-        )
-        while len(data_configs) > 0:
-            temp_batch = []
-            temp_num_parts = 0
-            unchosen_configs = []
-            while temp_num_parts < batch_size and len(data_configs) > 0:
-                config = data_configs.pop() # pop the last config
-                num_parts = config['num_parts']
-                if temp_num_parts + num_parts <= batch_size:
-                    temp_batch.append(config)
-                    temp_num_parts += num_parts
-                    progress_bar.update(1)
-                else:
-                    unchosen_configs.append(config) # add back to the end
-            data_configs = data_configs + unchosen_configs # concat the unchosen configs
-            if temp_num_parts == batch_size:
-                # Successfully get a batch
-                if len(temp_batch) < batch_size:
-                    # pad the batch
-                    temp_batch += [{}] * (batch_size - len(temp_batch))
-                batched_data_configs += temp_batch
-                # Else, the code enters here because len(data_configs) == 0
-                # which means in the left data_configs, there are no enough 
-                # "suitable" configs to form a batch. 
-                # Thus, drop the uncompleted batch.
-        progress_bar.close()
-        return batched_data_configs
+        packed, self.packing_stats = pack_configs(data_configs, batch_size)
+        return packed
         
     def __getitem__(self, idx: int):
         data_config = self.data_configs[idx]
@@ -765,7 +702,7 @@ class BatchedObjaversePartDatasetOriginal(ObjaversePartDatasetOriginal):
         images = torch.cat([data['images'] for data in batch], dim=0) # [N, H, W, 3]
         surfaces = torch.cat([data['part_surfaces'] for data in batch], dim=0) # [N, P, 6]
         num_parts = torch.LongTensor([data['part_surfaces'].shape[0] for data in batch])
-        assert images.shape[0] == surfaces.shape[0] == num_parts.sum() == self.batch_size
+        assert images.shape[0] == surfaces.shape[0] == num_parts.sum() and 0 < images.shape[0] <= self.batch_size
         batch = {
             "images": images,
             "part_surfaces": surfaces,

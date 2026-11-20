@@ -136,7 +136,15 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--num-samples", type=int, default=10000)
     ap.add_argument("--threshold", type=float, default=0.1)
     ap.add_argument("--metric", default="l2")
-    ap.add_argument("--alignment", choices=("none", "translation", "similarity", "first_frame_similarity"), default="similarity")
+    ap.add_argument(
+        "--alignment",
+        choices=("none", "translation", "similarity", "yaw_similarity", "first_frame_similarity", "multi_anchor_similarity"),
+        default="similarity",
+    )
+    ap.add_argument(
+        "--alignment-up-axis", choices=("x", "y", "z"), default="y",
+        help="Shared prediction/GT up axis for yaw_similarity; does not convert coordinates.",
+    )
     ap.add_argument("--object-assignment", choices=("fixed", "best"), default="best")
     ap.add_argument("--com-method", choices=("vertex_centroid", "volume_center_mass", "bbox_center"), default="vertex_centroid")
     ap.add_argument("--skip-raw-metrics", action=argparse.BooleanOptionalAction, default=True)
@@ -284,6 +292,7 @@ def run_reconstruction(args: argparse.Namespace, variant: Variant, env: dict[str
         "--threshold", args.threshold,
         "--metric", args.metric,
         "--alignment", args.alignment,
+        "--alignment-up-axis", args.alignment_up_axis,
         "--object-assignment", args.object_assignment,
         "--com-method", args.com_method,
     ]
@@ -305,6 +314,8 @@ def run_physics(args: argparse.Namespace, variant: Variant, env: dict[str, str] 
         args.python,
         EVALUATE_PHYSICS,
         "--inference-dir", paths["pred_export"],
+        "--trajectory-alignment", "yaw_similarity" if args.alignment == "yaw_similarity" else "similarity",
+        "--alignment-up-axis", args.alignment_up_axis,
         "--metadata", paths["metadata"],
         "--output-dir", paths["physics"],
         "--com-method", args.com_method,

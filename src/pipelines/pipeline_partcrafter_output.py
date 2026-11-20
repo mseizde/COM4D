@@ -7,7 +7,7 @@ import trimesh
 from diffusers.utils import BaseOutput
 from PIL import Image
 
-from ..models.object_memory import ObjectMemoryState
+from ..models.object_memory import ObjectKinematics, ObjectMemoryState, ObjectPose
 
 
 @dataclass
@@ -32,6 +32,11 @@ class PartCrafter3D4DOutput(BaseOutput):
     scene_latents: Optional[torch.Tensor] = None
     dynamic_latents: Optional[torch.Tensor] = None
     object_memory: Optional[ObjectMemoryState] = None
+    canonical_dynamic_meshes: Optional[List[trimesh.Trimesh]] = None
+    object_poses: Optional[ObjectPose] = None
+    raw_object_poses: Optional[ObjectPose] = None
+    object_kinematics: Optional[ObjectKinematics] = None
+    canonical_frame_indices: Optional[List[int]] = None
     scene_renders: Optional[List[Image.Image]] = None
     time: Optional[float] = None
     

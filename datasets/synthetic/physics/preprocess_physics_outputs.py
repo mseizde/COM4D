@@ -588,6 +588,26 @@ def process_sequence(
     if frame_limit is not None:
         frames = frames[:frame_limit]
 
+    # Motion type is a property of a tracked part over the whole trajectory.
+    # Physics/URDF parts are rigid by construction; a part is static only when
+    # both its translation and orientation remain constant.
+    motion_types = []
+    for part_name in part_names:
+        spec = ordered_specs[part_name]
+        poses = [object_pose(part_name, spec, frame) for frame in frames]
+        p0 = np.asarray(poses[0][0], dtype=np.float64)
+        q0 = np.asarray(poses[0][1], dtype=np.float64)
+        q0 /= max(float(np.linalg.norm(q0)), 1e-8)
+        moved = False
+        for position, quaternion in poses[1:]:
+            p_value = np.asarray(position, dtype=np.float64)
+            q_value = np.asarray(quaternion, dtype=np.float64)
+            q_value /= max(float(np.linalg.norm(q_value)), 1e-8)
+            if np.linalg.norm(p_value - p0) > 1e-6 or 1.0 - abs(float(np.dot(q_value, q0))) > 1e-7:
+                moved = True
+                break
+        motion_types.append("dynamic-rigid" if moved else "static")
+
     sequence_center = np.zeros(3, dtype=np.float64)
     sequence_scale = 1.0
     if sequence_normalize_surfaces:
@@ -610,6 +630,26 @@ def process_sequence(
     visible_output_root = output_root / "masks_visible" / sequence_name
     amodal_output_root = output_root / "masks_amodal" / sequence_name
     preproc_root.mkdir(parents=True, exist_ok=True)
+
+    # Sample every rigid link once in its own local frame. These exact samples
+    # are shared by every trajectory frame.
+    canonical_path = preproc_root / f"{sequence_name}_canonical_parts.npy"
+    if overwrite or not canonical_path.exists():
+        first_named_meshes = build_frame_meshes(
+            metadata, frames[0], sphere_subdivisions,
+            include_static_parts=include_static_parts,
+            floor_size=floor_size, mesh_cache=mesh_cache,
+        )
+        canonical_parts = []
+        for part_name, posed_mesh in first_named_meshes:
+            spec = ordered_specs[part_name]
+            position, quaternion = object_pose(part_name, spec, frames[0])
+            local_mesh = posed_mesh.copy()
+            local_mesh.apply_transform(np.linalg.inv(transform_matrix(position, quaternion)))
+            if sequence_normalize_surfaces:
+                local_mesh.apply_scale(float(sequence_scale))
+            canonical_parts.append(surface_dict(local_mesh, num_points, normalize=normalize_surfaces)[0])
+        np.save(canonical_path, {"parts": canonical_parts, "part_names": part_names})
 
     entries = []
     for frame in frames:
@@ -650,6 +690,7 @@ def process_sequence(
                     {
                         "num_parts": len(part_meshes),
                         "part_names": [part_name for part_name, _ in named_part_meshes],
+                        "part_identity": [{"name": n, "parent_object_id": ordered_specs[n].get("parent_object_id"), "urdf_link_name": ordered_specs[n].get("urdf_link_name"), "parent_link_name": ordered_specs[n].get("parent_link_name"), "joint_name": ordered_specs[n].get("joint_name")} for n, _ in named_part_meshes],
                         "mesh_path": str((glb_dir / f"{name}.glb").resolve()) if write_glb else None,
                         "source_metadata": str(processed_metadata_path.resolve()),
                         "sequence_normalization": {
@@ -667,6 +708,29 @@ def process_sequence(
                 for part_name, part_mesh in named_part_meshes:
                     scene.add_geometry(part_mesh, geom_name=part_name)
                 scene.export(glb_dir / f"{name}.glb", file_type="glb")
+
+        # Point clouds are often generated in an earlier preprocessing pass
+        # without GLBs.  Backfill the inspection/evaluation mesh independently
+        # instead of requiring all (large) surface samples to be overwritten.
+        frame_glb_path = glb_dir / f"{name}.glb"
+        if write_glb and not frame_glb_path.exists():
+            named_part_meshes = build_frame_meshes(
+                metadata,
+                frame,
+                sphere_subdivisions,
+                include_static_parts=include_static_parts,
+                floor_size=floor_size,
+                mesh_cache=mesh_cache,
+            )
+            if sequence_normalize_surfaces:
+                named_part_meshes = [
+                    (part_name, apply_shared_normalization(mesh, sequence_center, sequence_scale))
+                    for part_name, mesh in named_part_meshes
+                ]
+            scene = trimesh.Scene()
+            for part_name, part_mesh in named_part_meshes:
+                scene.add_geometry(part_mesh, geom_name=part_name)
+            scene.export(frame_glb_path, file_type="glb")
 
         object_translation = []
         object_quaternion = []
@@ -735,6 +799,11 @@ def process_sequence(
                 "surface_path": str(points_path.resolve()),
                 "image_path": str(image_path.resolve()),
                 "object_names": part_names,
+                "motion_types": motion_types,
+                "canonical_surface_path": str(canonical_path.resolve()),
+                "part_identity": [{"name": n, "parent_object_id": ordered_specs[n].get("parent_object_id"), "urdf_link_name": ordered_specs[n].get("urdf_link_name"), "parent_link_name": ordered_specs[n].get("parent_link_name"), "joint_name": ordered_specs[n].get("joint_name")} for n in part_names],
+                "joint_positions": frame.get("joint_positions", {}),
+                "joint_velocities": frame.get("joint_velocities", {}),
                 "object_translation": object_translation,
                 "object_quaternion_xyzw": object_quaternion,
                 "object_linear_velocity": object_linear_velocity,

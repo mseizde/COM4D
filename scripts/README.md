@@ -14,6 +14,50 @@ calls to lower-level helpers.
 - `eval/render_prediction_gifs.py`: backfill prediction GIFs; with GT camera/alignment metadata it also writes three-panel diagnostic, aligned-orbit, and faded-prediction + GT-wireframe artifacts.
 - `eval/run_benchmark.py`: combine reconstruction and physics evaluation.
 
+### Trajectory alignment comparison
+
+`evaluate_reconstruction.py --alignment similarity` fits one full Sim(3) to
+all matched object centers across the sequence. `--alignment yaw_similarity`
+fits translation, positive uniform scale, and only rotation about the shared
+up axis (`--alignment-up-axis y`, the decoder convention, by default). Both
+apply one transform to every predicted object/frame. For example, from the
+repository root, evaluate the same exports in separate output directories:
+
+```bash
+python scripts/eval/evaluate_reconstruction.py --pred-dir PRED --gt-dir GT \
+  --alignment similarity --output-dir RESULTS/full_sim3
+python scripts/eval/evaluate_reconstruction.py --pred-dir PRED --gt-dir GT \
+  --alignment yaw_similarity --alignment-up-axis y --output-dir RESULTS/yaw_sim3
+```
+
+Prediction and GT must already share an up-axis convention. The flag selects
+the allowed rotation axis; it does not convert coordinates. For right-handed
+Z-up GT, one possible fixed conversion to Y-up is `(x, y, z) -> (x, z, -y)`
+(a -90-degree rotation about X). Apply the chosen conversion consistently to
+GT meshes, trajectory positions, and world-frame pose rotations. Camera
+extrinsics must also be converted if used for rendering. A plain Y/Z swap
+is a reflection, not a rotation. Do not rotate data that was already converted.
+
+Standalone physics evaluation uses `--trajectory-alignment yaw_similarity
+--alignment-up-axis y` (default: `--trajectory-alignment similarity`). Its
+`--metadata-up-axis` only controls metadata support checks, not coordinate
+conversion; set it to `y` for converted Y-up metadata. Reconstruction JSON and
+physics JSON/CSV record the chosen alignment and yaw axis.
+
+The reconstruction batch and inference-ablation runners accept `--alignment
+yaw_similarity --alignment-up-axis y`. The statistical runner accepts
+`--recon-alignment yaw_similarity --recon-alignment-up-axis y`. The latter two
+also select yaw-only trajectory fitting for physics metrics when reconstruction
+uses yaw alignment; other reconstruction modes retain full-Sim(3) physics
+alignment. Use separate evaluation roots for comparisons and `--force-metrics`
+where supported when reusing existing runs, to avoid loading earlier scores.
+
+Yaw is unobservable for purely vertical/stationary center tracks; the solver
+chooses zero yaw when horizontal correlation vanishes. Stationary source tracks
+use unit scale. Fits without a positive scale optimum are rejected. The shared
+Python helper retains its historical Z-axis default; evaluators explicitly
+pass their Y-up default.
+
 ## Room/Layout Priors
 
 These are experimental inference-time geometry/layout utilities:

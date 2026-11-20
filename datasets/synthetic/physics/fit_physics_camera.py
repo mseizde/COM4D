@@ -31,7 +31,9 @@ def scene_points(metadata: dict[str, Any]) -> np.ndarray:
         half = np.asarray(size, dtype=float) / 2
         offsets = np.asarray([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], dtype=float) * half
         for frame in metadata['frames']:
-            state = frame.get('objects', {}).get(name, {})
+            # Dataset metadata stores poses under frame['objects'][name],
+            # while eval scenario metadata stores them directly at frame[name].
+            state = frame.get('objects', {}).get(name, frame.get(name, {}))
             center = np.asarray(state.get('position', spec.get('position', [0, 0, 0])), dtype=float)
             rotation = _rotation(state.get('quaternion', [0, 0, 0, 1]))
             points.extend(center + offsets @ rotation.T)

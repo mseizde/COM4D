@@ -75,9 +75,40 @@ class ObjectPosePredictionHead(nn.Module):
         channels: int,
         hidden_channels: Optional[int] = None,
         predict_scale: bool = False,
+        canonical_channels: Optional[int] = None,
+        canonical_attention_dim: int = 256,
+        canonical_attention_heads: int = 8,
+        pose_image_channels: Optional[int] = None,
+        pose_attention_dim: int = 256,
+        pose_attention_heads: int = 8,
+        pose_mask_feature_dim: int = 6,
+        enable_pose_full_frame_conditioning: bool = False,
+        enable_pose_temporal_image_conditioning: bool = False,
+        enable_pose_camera_conditioning: bool = False,
+        pose_camera_dim: int = 25,
+        enable_pose_timestep_conditioning: bool = False,
     ) -> None:
         super().__init__()
         self.predict_scale = bool(predict_scale)
+        self.canonical_conditioner = (
+            CanonicalPoseConditioner(
+                channels, canonical_channels, canonical_attention_dim, canonical_attention_heads
+            ) if canonical_channels is not None else None
+        )
+        self.visual_conditioner = (
+            PoseVisualConditioner(
+                channels=channels,
+                image_channels=pose_image_channels,
+                attention_dim=pose_attention_dim,
+                num_heads=pose_attention_heads,
+                mask_feature_dim=pose_mask_feature_dim,
+                use_full_frame=enable_pose_full_frame_conditioning,
+                use_temporal_image_context=enable_pose_temporal_image_conditioning,
+                use_camera=enable_pose_camera_conditioning,
+                camera_dim=pose_camera_dim,
+                use_timestep=enable_pose_timestep_conditioning,
+            ) if pose_image_channels is not None else None
+        )
         hidden_channels = hidden_channels or channels
         self.net = nn.Sequential(
             nn.LayerNorm(channels),
@@ -86,13 +117,222 @@ class ObjectPosePredictionHead(nn.Module):
             nn.Linear(hidden_channels, 8 if self.predict_scale else 7),
         )
 
-    def forward(self, tokens: torch.Tensor) -> ObjectPose:
-        prediction = self.net(tokens.float().mean(dim=-2))
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        canonical_tokens: Optional[torch.Tensor] = None,
+        image_tokens: Optional[torch.Tensor] = None,
+        full_image_tokens: Optional[torch.Tensor] = None,
+        mask_features: Optional[torch.Tensor] = None,
+        camera_params: Optional[torch.Tensor] = None,
+        timestep: Optional[torch.Tensor] = None,
+        num_frames: Optional[Union[int, torch.Tensor]] = None,
+        num_parts: Optional[Union[int, torch.Tensor]] = None,
+    ) -> ObjectPose:
+        if canonical_tokens is not None:
+            if self.canonical_conditioner is None:
+                raise ValueError("canonical pose tokens were provided but conditioning is disabled")
+            tokens = self.canonical_conditioner(tokens, canonical_tokens)
+        parameter = next(self.net.parameters())
+        pooled = tokens.mean(dim=-2).to(device=parameter.device, dtype=parameter.dtype)
+        if image_tokens is not None:
+            if self.visual_conditioner is None:
+                raise ValueError("pose image tokens were provided but direct pose-image conditioning is disabled")
+            pooled = self.visual_conditioner(
+                pooled, image_tokens, full_image_tokens=full_image_tokens,
+                mask_features=mask_features, camera_params=camera_params, timestep=timestep,
+                num_frames=num_frames, num_parts=num_parts,
+            )
+        prediction = self.net(pooled).float()
         translation = prediction[..., :3]
         quaternion = prediction[..., 3:7]
         quaternion = quaternion / quaternion.norm(dim=-1, keepdim=True).clamp_min(1e-8)
         scale = torch.nn.functional.softplus(prediction[..., 7:8]) + 1e-4 if self.predict_scale else None
         return ObjectPose(translation=translation, rotation=quaternion, scale=scale)
+
+
+@dataclass
+class ObjectKinematics:
+    linear_velocity: torch.Tensor
+    angular_velocity: torch.Tensor
+
+
+class CanonicalPoseConditioner(nn.Module):
+    """Token cross-attention from frame state into canonical geometry latents."""
+
+    def __init__(self, channels: int, canonical_channels: int, attention_dim: int = 256, num_heads: int = 8):
+        super().__init__()
+        if attention_dim % num_heads:
+            raise ValueError("canonical pose attention_dim must be divisible by num_heads")
+        self.query_norm = nn.LayerNorm(channels)
+        self.query_proj = nn.Linear(channels, attention_dim)
+        self.canonical_norm = nn.LayerNorm(canonical_channels)
+        self.canonical_proj = nn.Linear(canonical_channels, attention_dim)
+        self.attention = nn.MultiheadAttention(attention_dim, num_heads, batch_first=True)
+        self.out_proj = nn.Linear(attention_dim, channels)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, frame_tokens: torch.Tensor, canonical_tokens: torch.Tensor) -> torch.Tensor:
+        if frame_tokens.shape[0] != canonical_tokens.shape[0]:
+            raise ValueError("canonical pose tokens must align one-to-one with frame latent banks")
+        parameter = self.query_proj.weight
+        frame_tokens = frame_tokens.to(device=parameter.device, dtype=parameter.dtype)
+        canonical_tokens = canonical_tokens.to(device=parameter.device, dtype=parameter.dtype)
+        query = self.query_proj(self.query_norm(frame_tokens))
+        canonical = self.canonical_proj(self.canonical_norm(canonical_tokens))
+        attended, _ = self.attention(query, canonical, canonical, need_weights=False)
+        return frame_tokens + self.out_proj(attended)
+
+
+class PoseVisualConditioner(nn.Module):
+    """Small measurement branch for direct, frozen image and metadata pose cues.
+
+    One query per object-frame attends to its DINO tokens (and optionally its
+    object's tokens from adjacent frames).  This deliberately avoids attending
+    every geometry latent token to every image token.
+    """
+
+    def __init__(
+        self, channels: int, image_channels: int, attention_dim: int, num_heads: int,
+        mask_feature_dim: int, use_full_frame: bool, use_temporal_image_context: bool,
+        use_camera: bool, camera_dim: int, use_timestep: bool,
+    ) -> None:
+        super().__init__()
+        if attention_dim % num_heads:
+            raise ValueError("pose_attention_dim must be divisible by pose_attention_heads")
+        self.use_full_frame = bool(use_full_frame)
+        self.use_temporal_image_context = bool(use_temporal_image_context)
+        self.use_camera = bool(use_camera)
+        self.use_timestep = bool(use_timestep)
+        self.query = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, attention_dim))
+        self.image_norm = nn.LayerNorm(image_channels)
+        self.image_proj = nn.Linear(image_channels, attention_dim)
+        self.image_attention = nn.MultiheadAttention(attention_dim, num_heads, batch_first=True)
+        self.full_attention = (
+            nn.MultiheadAttention(attention_dim, num_heads, batch_first=True) if self.use_full_frame else None
+        )
+        self.temporal_attention = (
+            nn.MultiheadAttention(attention_dim, num_heads, batch_first=True)
+            if self.use_temporal_image_context else None
+        )
+        metadata_dim = 0
+        self.mask_proj = None
+        self.camera_proj = None
+        self.timestep_proj = None
+        if mask_feature_dim > 0:
+            self.mask_proj = nn.Sequential(nn.LayerNorm(mask_feature_dim), nn.Linear(mask_feature_dim, attention_dim))
+            metadata_dim += attention_dim
+        if self.use_camera:
+            self.camera_proj = nn.Sequential(nn.LayerNorm(camera_dim), nn.Linear(camera_dim, attention_dim))
+            metadata_dim += attention_dim
+        if self.use_timestep:
+            self.timestep_proj = nn.Linear(1, attention_dim)
+            metadata_dim += attention_dim
+        self.metadata_proj = nn.Linear(metadata_dim, attention_dim) if metadata_dim else None
+        self.out_proj = nn.Linear(attention_dim, channels)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    @staticmethod
+    def _counts(value: Optional[Union[int, torch.Tensor]], expected: int) -> List[int]:
+        if value is None:
+            return [expected]
+        if isinstance(value, int):
+            return [value]
+        return [int(item) for item in value.detach().cpu().reshape(-1).tolist()]
+
+    def _temporal_context(
+        self, query: torch.Tensor, image: torch.Tensor,
+        num_frames: Optional[Union[int, torch.Tensor]], num_parts: Optional[Union[int, torch.Tensor]],
+    ) -> torch.Tensor:
+        frame_counts = self._counts(num_frames, image.shape[0])
+        part_counts = self._counts(num_parts, 1)
+        if len(part_counts) == 1 and len(frame_counts) > 1:
+            part_counts *= len(frame_counts)
+        if len(frame_counts) != len(part_counts):
+            raise ValueError("num_frames and num_parts must describe the same number of pose groups")
+        outputs, offset = [], 0
+        for frames, parts in zip(frame_counts, part_counts):
+            count = frames * parts
+            group = image[offset:offset + count].reshape(frames, parts, image.shape[1], image.shape[2])
+            group_query = query[offset:offset + count].reshape(frames, parts, 1, query.shape[-1])
+            # Each object-frame can inspect all frames of its own object only.
+            for part in range(parts):
+                keys = group[:, part].reshape(1, frames * image.shape[1], image.shape[2]).expand(frames, -1, -1)
+                attended, _ = self.temporal_attention(group_query[:, part], keys, keys, need_weights=False)
+                outputs.append((offset, part, attended))
+            offset += count
+        result = torch.empty_like(query)
+        offset = 0
+        for frames, parts in zip(frame_counts, part_counts):
+            for part in range(parts):
+                _, _, attended = outputs.pop(0)
+                result[offset + part:offset + frames * parts:parts] = attended
+            offset += frames * parts
+        return result
+
+    def forward(
+        self, pooled: torch.Tensor, image_tokens: torch.Tensor, *, full_image_tokens: Optional[torch.Tensor],
+        mask_features: Optional[torch.Tensor], camera_params: Optional[torch.Tensor], timestep: Optional[torch.Tensor],
+        num_frames: Optional[Union[int, torch.Tensor]], num_parts: Optional[Union[int, torch.Tensor]],
+    ) -> torch.Tensor:
+        parameter = self.query[1].weight
+        pooled = pooled.to(device=parameter.device, dtype=parameter.dtype)
+        image = self.image_proj(self.image_norm(image_tokens.to(device=parameter.device, dtype=parameter.dtype)))
+        query = self.query(pooled).unsqueeze(1)
+        fused, _ = self.image_attention(query, image, image, need_weights=False)
+        if self.full_attention is not None and full_image_tokens is not None:
+            full = self.image_proj(self.image_norm(full_image_tokens.to(device=parameter.device, dtype=parameter.dtype)))
+            attended, _ = self.full_attention(query, full, full, need_weights=False)
+            fused = fused + attended
+        if self.temporal_attention is not None:
+            fused = fused + self._temporal_context(query, image, num_frames, num_parts)
+        # ``metadata_proj`` is sized from the enabled modalities, whereas a
+        # mixed training run may only supply a modality for some datasets
+        # (e.g. masks for physics but not 4D).  Keep one slot per enabled
+        # modality and use a zero feature for an unavailable observation.
+        # Besides preserving the projection width, this makes an omitted
+        # modality a true no-op rather than feeding its projection bias.
+        metadata = []
+        absent_feature = lambda: pooled.new_zeros((pooled.shape[0], self.out_proj.in_features))
+        if self.mask_proj is not None:
+            metadata.append(
+                self.mask_proj(mask_features.to(device=parameter.device, dtype=parameter.dtype))
+                if mask_features is not None else absent_feature()
+            )
+        if self.camera_proj is not None:
+            metadata.append(
+                self.camera_proj(camera_params.to(device=parameter.device, dtype=parameter.dtype))
+                if camera_params is not None else absent_feature()
+            )
+        if self.timestep_proj is not None:
+            metadata.append(
+                self.timestep_proj(torch.log1p(timestep.float()).to(device=parameter.device, dtype=parameter.dtype).reshape(-1, 1))
+                if timestep is not None else absent_feature()
+            )
+        if self.metadata_proj is not None:
+            fused = fused + self.metadata_proj(torch.cat(metadata, dim=-1)).unsqueeze(1)
+        return pooled + self.out_proj(fused.squeeze(1))
+
+
+class ObjectKinematicsPredictionHead(nn.Module):
+    """Predict world-frame linear and angular velocity."""
+
+    def __init__(self, channels: int, hidden_channels: Optional[int] = None) -> None:
+        super().__init__()
+        hidden_channels = hidden_channels or channels
+        self.net = nn.Sequential(
+            nn.LayerNorm(channels), nn.Linear(channels, hidden_channels), nn.SiLU(),
+            nn.Linear(hidden_channels, 6),
+        )
+
+    def forward(self, tokens: torch.Tensor) -> ObjectKinematics:
+        parameter = next(self.net.parameters())
+        pooled = tokens.mean(dim=-2).to(device=parameter.device, dtype=parameter.dtype)
+        prediction = self.net(pooled).float()
+        return ObjectKinematics(prediction[..., :3], prediction[..., 3:6])
+
 
 
 @dataclass

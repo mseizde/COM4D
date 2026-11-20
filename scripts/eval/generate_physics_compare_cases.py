@@ -175,6 +175,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--no-save-camera-metadata", action="store_true", help="Do not persist camera metadata in generated physics_metadata.json files.")
 
     ap.add_argument("--radius-range", type=float, nargs=2, default=None)
+    ap.add_argument("--sphere-hit-initial-gap", type=float, default=None)
     ap.add_argument("--mass-range", type=float, nargs=2, default=None)
     ap.add_argument("--height-range", type=float, nargs=2, default=None)
     ap.add_argument("--drop-height-range", type=float, nargs=2, default=None)
@@ -298,6 +299,10 @@ def sample_params(args: argparse.Namespace, sample_index: int, scenario: str) ->
     lateral1 = sample_range(rng, lateral_speed_range)
     vertical0 = sample_range(rng, vertical_speed_range)
     vertical1 = sample_range(rng, vertical_speed_range)
+    ball_0_radius = sample_range(rng, radius_range)
+    ball_1_radius = sample_range(rng, radius_range)
+    drop_height = sample_range(rng, drop_height_range)
+    ball_0_height = sample_range(rng, height_range)
 
     ball_0_xy = [-x0, y0]
     ball_1_xy = [x1, y1]
@@ -309,17 +314,23 @@ def sample_params(args: argparse.Namespace, sample_index: int, scenario: str) ->
         ball_0_velocity = [-speed0, lateral0, vertical0]
         ball_1_velocity = [speed1, lateral1, vertical1]
 
+    # The scenario simulator uses ball_0_height as the actual offset above
+    # the sphere's radius. Keep the falling ball at drop_height even when the
+    # generic low-height range is supplied for other scenarios.
+    if scenario == "ball_drop":
+        ball_0_height = max(0.0, drop_height - ball_0_radius)
+
     return {
         "seed": args.seed + sample_index,
-        "ball_0_radius": sample_range(rng, radius_range),
-        "ball_1_radius": sample_range(rng, radius_range),
+        "ball_0_radius": ball_0_radius,
+        "ball_1_radius": ball_1_radius,
         "ball_0_mass": sample_range(rng, mass_range),
         "ball_1_mass": sample_range(rng, mass_range),
         "ball_0_xy": ball_0_xy,
         "ball_1_xy": ball_1_xy,
-        "ball_0_height": sample_range(rng, height_range),
+        "ball_0_height": ball_0_height,
         "ball_1_height": sample_range(rng, height_range),
-        "drop_height": sample_range(rng, drop_height_range),
+        "drop_height": drop_height,
         "wall_distance": sample_range(rng, wall_distance_range),
         "occluder_y": sample_range(rng, occluder_y_range),
         "occluder_size": sample_range(rng, occluder_size_range),
@@ -424,6 +435,7 @@ def build_pipeline_cmd(args: argparse.Namespace, raw_dir: Path, params: dict[str
         args.device,
         "--blender-threads",
         args.blender_threads,
+        "--diverse-colors",
     ]
     if not args.no_save_depth:
         cmd.append("--save-depth")
@@ -476,6 +488,22 @@ def raw_case_complete(raw_dir: Path, input_dir: Path) -> bool:
         and any(input_dir.glob("masks/frame_*_object_*.png"))
     )
 
+
+def fit_camera_command(cmd: list[str], metadata_path: Path) -> list[str]:
+    sys.path.insert(0, str(PHYSICS_DIR))
+    from fit_physics_camera import fit_camera  # type: ignore
+
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    azimuth = float(cmd[cmd.index("--camera-azimuth") + 1])
+    height = float(cmd[cmd.index("--camera-height") + 1])
+    lens = float(cmd[cmd.index("--camera-focal-length") + 1])
+    target, distance = fit_camera(metadata, azimuth, height, lens, margin=0.08)
+    fitted = cmd.copy()
+    idx = fitted.index("--camera-target") + 1
+    fitted[idx:idx + 3] = [cli_float(value) for value in target]
+    fitted[fitted.index("--camera-distance") + 1] = cli_float(distance)
+    return fitted
+
 def main() -> None:
     args = parse_args()
     root = args.dataset_root.expanduser().resolve()
@@ -513,7 +541,13 @@ def main() -> None:
                         shutil.rmtree(path)
             params = sample_params(args, retry_sample_index, scenario)
             try:
-                run(build_pipeline_cmd(args, raw_dir, params, scenario), dry_run=args.dry_run)
+                cmd = build_pipeline_cmd(args, raw_dir, params, scenario)
+                if args.dry_run:
+                    run(cmd, dry_run=True)
+                else:
+                    run(cmd + ["--skip-render"], dry_run=False)
+                    fitted_cmd = fit_camera_command(cmd, raw_dir / "physics_metadata.json")
+                    run(fitted_cmd + ["--skip-simulation"], dry_run=False)
                 run(
                     [
                         sys.executable,

@@ -29,7 +29,8 @@ from src.utils.render_utils import (
     load_pred_to_gt_transform,
     render_sequence_fixed_camera,
 )
-import pyrender
+from scripts.eval.render_generic_gt_overlay import edge_tube_mesh
+from src.utils.metric_utils import scene_to_single_mesh
 
 
 def parse_args() -> argparse.Namespace:
@@ -85,6 +86,8 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="Use a coarse icosphere for GT ball wireframes. Set <0 to use the canonical rendered mesh.",
     )
+    ap.add_argument("--gt-wireframe-max-edges", type=int, default=12000, help="Maximum sampled GT mesh edges drawn in alignment overlays.")
+    ap.add_argument("--gt-wireframe-edge-radius-fraction", type=float, default=0.0012, help="GT wire tube radius relative to the mesh bounds diagonal.")
     ap.add_argument("--insert-orbit-first-frame", action="store_true", help="Insert a frozen 360-degree prediction-space azimuth orbit after the first temporal frame.")
     ap.add_argument("--insert-orbit-last-frame", action="store_true", help="Insert a frozen 360-degree prediction-space azimuth orbit after the last temporal frame.")
     ap.add_argument("--insert-orbit-every", type=int, default=0, help="Insert a frozen prediction-space azimuth orbit after every N temporal frames; 0 disables periodic insertion.")
@@ -647,7 +650,7 @@ def fade_prediction(image: Image.Image, alpha: float) -> Image.Image:
 def overlay_wireframe(prediction: Image.Image, wireframe: Image.Image, alpha: float) -> Image.Image:
     faded = fade_prediction(prediction, alpha)
     wire = np.asarray(wireframe.convert("RGB"), dtype=np.uint8)
-    mask_array = (255 - wire.min(axis=2)).astype(np.uint8)
+    mask_array = np.clip((255 - wire.min(axis=2)).astype(np.float32) * 0.72, 0.0, 190.0).astype(np.uint8)
     mask = Image.fromarray(mask_array)
     return Image.composite(wireframe.convert("RGB"), faded, mask)
 
@@ -886,9 +889,16 @@ def render_export_dir(export_dir: Path, args: argparse.Namespace) -> str:
                 rotating_predictions, image_size=size, light_intensity=5.0, return_type="pil", bg_color=(255, 255, 255, 255),
                 camera_metadata=camera_metadata, pred_to_gt_transform=np.eye(4, dtype=np.float64),
             )
+            gt_wire_scenes = [
+                trimesh.Scene(edge_tube_mesh(
+                    scene_to_single_mesh(scene),
+                    max_edges=args.gt_wireframe_max_edges,
+                    radius_fraction=args.gt_wireframe_edge_radius_fraction,
+                ))
+                for scene in rotating_gt_scenes
+            ]
             gt_wireframes = render_sequence_fixed_camera(
-                rotating_gt_scenes, image_size=size, light_intensity=5.0, return_type="pil", bg_color=(255, 255, 255, 255),
-                flags=pyrender.constants.RenderFlags.ALL_WIREFRAME,
+                gt_wire_scenes, image_size=size, light_intensity=5.0, return_type="pil", bg_color=(255, 255, 255, 255),
                 camera_metadata=camera_metadata, pred_to_gt_transform=np.eye(4, dtype=np.float64),
             )
             overlays = [

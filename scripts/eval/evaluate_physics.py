@@ -28,6 +28,7 @@ except Exception:  # pragma: no cover - optional dependency fallback
 from src.utils.metric_utils import (  # noqa: E402
     align_umeyama,
     axis_index,
+    up_axis_conversion,
     bbox_iou_3d,
     bbox_overlap_area_xz,
     bbox_overlap_volume,
@@ -48,7 +49,25 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--inference-dir", type=Path, required=True)
     ap.add_argument("--metadata", type=Path, default=None, help="Optional PyBullet physics_metadata.json.")
+    ap.add_argument(
+        "--gt-glb-dir", type=Path, default=None,
+        help="Optional directory of per-frame GT scene GLBs. Geometry/node names must match dynamic/object_* prediction tracks.",
+    )
+    ap.add_argument(
+        "--trajectory-transform-json", type=Path, default=None,
+        help="Optional reconstruction metrics JSON or first-frame fit sidecar; use its saved prediction-to-GT transform without refitting.",
+    )
+    ap.add_argument("--gt-frame-offset", type=int, default=0,
+                    help="Subtract this value from GT frame indices before matching prediction frames.")
     ap.add_argument("--output-dir", type=Path, default=None, help="Defaults to <inference-dir>/eval_physics.")
+    ap.add_argument(
+        "--trajectory-alignment", choices=("similarity", "yaw_similarity"), default="similarity",
+        help="Global trajectory fit: full Sim(3), or translation + scale + yaw only.",
+    )
+    ap.add_argument(
+        "--alignment-up-axis", choices=("x", "y", "z"), default=None,
+        help="Yaw axis in GT coordinates (defaults to --metadata-up-axis); prediction coordinates are converted first.",
+    )
     ap.add_argument("--floor-height", type=float, default=0.0)
     ap.add_argument("--up-axis", choices=("x", "y", "z"), default="y")
     ap.add_argument(
@@ -74,6 +93,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Omit legacy penetration/collision/scale/speed summary fields; detailed CSVs are still written.",
     )
+    ap.add_argument("--trajectory-only", action="store_true",
+                    help="Only compute saved-transform trajectory metrics; skip floor, bounds, scale, and pair-collision diagnostics.")
     return ap.parse_args()
 
 
@@ -205,9 +226,8 @@ def metadata_object_position(
 
 
 def mesh_center_of_mass(geom: Any, method: str) -> tuple[np.ndarray, str]:
-    bounds_center = center_from_bounds(bounds_from_mesh_or_scene(geom))
     if method == "bbox_center":
-        return bounds_center, "bbox_center"
+        return center_from_bounds(bounds_from_mesh_or_scene(geom)), "bbox_center"
     try:
         mesh = scene_to_single_mesh(geom)
         if method == "volume_center_mass":
@@ -220,7 +240,54 @@ def mesh_center_of_mass(geom: Any, method: str) -> tuple[np.ndarray, str]:
             return center, label
     except Exception:
         pass
-    return bounds_center, "bbox_center_fallback"
+    return center_from_bounds(bounds_from_mesh_or_scene(geom)), "bbox_center_fallback"
+
+
+def gt_scene_track_centers(gt_dir: Path | None, method: str, frame_offset: int = 0) -> dict[int, dict[str, np.ndarray]]:
+    """Read object centers from named geometries in per-frame GT scene GLBs."""
+    tracks: dict[int, dict[str, np.ndarray]] = {}
+    if gt_dir is None:
+        return tracks
+    for path in sorted(gt_dir.glob("frame_*.glb"), key=frame_index):
+        frame = frame_index(path) - frame_offset
+        scene = load_mesh_or_scene(path)
+        centers: dict[str, np.ndarray] = {}
+        if hasattr(scene, "graph") and hasattr(scene, "geometry"):
+            for node in scene.graph.nodes_geometry:
+                transform, geometry_name = scene.graph.get(node)
+                geom = scene.geometry[geometry_name].copy()
+                geom.apply_transform(transform)
+                center, _ = mesh_center_of_mass(geom, method)
+                if center.shape == (3,) and np.isfinite(center).all():
+                    centers[str(node)] = center
+                    centers.setdefault(str(geometry_name), center)
+            if len(scene.graph.nodes_geometry) == 1 and centers:
+                centers.setdefault("object_000", next(iter(centers.values())))
+            elif centers and not any(re.fullmatch(r"object_\d+", name) for name in centers):
+                # Some single-object GT scenes (notably multipart humanoids) use
+                # per-part node names, while COM4D predictions expose one
+                # object_000 track. Add a whole-scene alias without removing
+                # the original part centers.
+                try:
+                    mesh = scene_to_single_mesh(scene)
+                    center, _ = mesh_center_of_mass(mesh, method)
+                    if center.shape == (3,) and np.isfinite(center).all():
+                        centers.setdefault("object_000", center)
+                except Exception:
+                    pass
+        if not centers:
+            try:
+                mesh = scene_to_single_mesh(scene)
+                center, _ = mesh_center_of_mass(mesh, method)
+                if center.shape == (3,) and np.isfinite(center).all():
+                    centers["object_000"] = center
+            except Exception:
+                pass
+        elif len(centers) == 1:
+            centers.setdefault("object_000", next(iter(centers.values())))
+        if centers:
+            tracks[frame] = centers
+    return tracks
 
 
 def apply_similarity(points: np.ndarray, scale: float, rotation: np.ndarray, translation: np.ndarray) -> np.ndarray:
@@ -240,12 +307,33 @@ def trajectory_error_stats(errors: np.ndarray) -> dict[str, float]:
 
 
 def trajectory_discrete_frechet(pred_aligned: np.ndarray, gt: np.ndarray) -> float:
-    if discrete_frechet_distance is None or len(pred_aligned) == 0 or len(gt) == 0:
+    pred_aligned = np.asarray(pred_aligned, dtype=np.float64)
+    gt = np.asarray(gt, dtype=np.float64)
+    if len(pred_aligned) == 0 or len(gt) == 0:
         return float("nan")
-    try:
-        return float(discrete_frechet_distance(np.asarray(pred_aligned, dtype=np.float64), np.asarray(gt, dtype=np.float64)))
-    except Exception:
-        return float("nan")
+    if discrete_frechet_distance is not None:
+        try:
+            return float(discrete_frechet_distance(pred_aligned, gt))
+        except Exception:
+            pass
+
+    # Standard discrete Frechet dynamic program as a dependency-free fallback.
+    # Keep one row of the cost matrix to bound memory for long sequences.
+    previous = np.full(len(gt), np.inf, dtype=np.float64)
+    for i, point in enumerate(pred_aligned):
+        current = np.full(len(gt), np.inf, dtype=np.float64)
+        distances = np.linalg.norm(gt - point[None, :], axis=1)
+        for j, distance in enumerate(distances):
+            if i == 0 and j == 0:
+                current[j] = distance
+            elif i == 0:
+                current[j] = max(current[j - 1], distance)
+            elif j == 0:
+                current[j] = max(previous[j], distance)
+            else:
+                current[j] = max(min(previous[j], previous[j - 1], current[j - 1]), distance)
+        previous = current
+    return float(previous[-1])
 
 
 def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -278,6 +366,7 @@ def main() -> None:
     output_dir = (args.output_dir or (inference_dir / "eval_physics")).expanduser().resolve()
     metadata = load_metadata(args.metadata)
     fps = float(args.fps or (metadata or {}).get("fps", 30.0))
+    gt_mesh_centers = gt_scene_track_centers(args.gt_glb_dir, args.com_method, args.gt_frame_offset)
 
     tracks = dynamic_object_paths(inference_dir)
     metadata_keys = object_to_metadata_key(list(tracks), metadata)
@@ -297,11 +386,19 @@ def main() -> None:
         for path in paths:
             frame = frame_index(path)
             geom = load_mesh_or_scene(path)
-            bounds = bounds_from_mesh_or_scene(geom)
             center, center_method = mesh_center_of_mass(geom, args.com_method)
+            gt_center = metadata_object_position(metadata_frames, frame, metadata_key) if metadata_key else None
+            if gt_center is None:
+                gt_center = gt_mesh_centers.get(frame, {}).get(object_id)
+            centers_by_object[object_id].append((frame, center))
+            if gt_center is not None:
+                gt_centers_by_object[object_id].append((frame, gt_center))
+            if args.trajectory_only:
+                continue
+
+            bounds = bounds_from_mesh_or_scene(geom)
             bbox_center = center_from_bounds(bounds)
             size = size_from_bounds(bounds)
-            gt_center = metadata_object_position(metadata_frames, frame, metadata_key) if metadata_key else None
             support_error = floor_support_error(bounds, args.floor_height, args.up_axis)
             penetration = floor_penetration_depth(bounds, args.floor_height, args.up_axis)
             floating = is_floating(bounds, args.floor_height, args.support_tol, args.up_axis)
@@ -351,9 +448,6 @@ def main() -> None:
             }
             object_rows.append(row)
             records_by_frame[frame].append({"object_id": object_id, "bounds": bounds})
-            centers_by_object[object_id].append((frame, center))
-            if gt_center is not None:
-                gt_centers_by_object[object_id].append((frame, gt_center))
 
     pair_rows: list[dict[str, Any]] = []
     collision_flags = []
@@ -385,18 +479,50 @@ def main() -> None:
                 global_pred_points.append(pred_center)
                 global_gt_points.append(gt_center)
 
+    alignment_name = "global_yaw_sim3" if args.trajectory_alignment == "yaw_similarity" else "global_sim3_umeyama"
     global_alignment_scale = float("nan")
     global_alignment_rotation = np.eye(3, dtype=np.float64)
     global_alignment_translation = np.full(3, float("nan"), dtype=np.float64)
     global_alignment_points = len(global_pred_points)
-    if global_alignment_points:
+    if args.trajectory_transform_json is not None:
+        transform_payload = json.loads(args.trajectory_transform_json.expanduser().read_text())
+        transform_summary = transform_payload.get("summary", transform_payload)
+        if "prediction_transform" in transform_payload and "ground_truth_transform" in transform_payload:
+            prediction_transform = np.asarray(transform_payload["prediction_transform"], dtype=np.float64)
+            ground_truth_transform = np.asarray(transform_payload["ground_truth_transform"], dtype=np.float64)
+            if prediction_transform.shape != (4, 4) or ground_truth_transform.shape != (4, 4):
+                raise ValueError("Fit sidecar prediction_transform and ground_truth_transform must be 4x4")
+            matrix = np.linalg.inv(ground_truth_transform) @ prediction_transform
+        else:
+            matrix = np.asarray(transform_summary.get("pred_to_gt_transform"), dtype=np.float64)
+        if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
+            raise ValueError("--trajectory-transform-json must contain a finite 4x4 summary.pred_to_gt_transform")
+        linear = matrix[:3, :3]
+        global_alignment_scale = float(np.mean(np.linalg.norm(linear, axis=0)))
+        if not np.isfinite(global_alignment_scale) or global_alignment_scale <= 0:
+            raise ValueError("Saved pred_to_gt_transform has an invalid scale")
+        global_alignment_rotation = linear / global_alignment_scale
+        global_alignment_translation = matrix[:3, 3].copy()
+        alignment_name = "saved_reconstruction_transform"
+    elif global_alignment_points:
         try:
+            pred_fit_points = np.stack(global_pred_points, axis=0)
+            gt_fit_points = np.stack(global_gt_points, axis=0)
+            target_up = args.alignment_up_axis or args.metadata_up_axis
+            basis = up_axis_conversion(args.up_axis, args.metadata_up_axis) if args.trajectory_alignment == "yaw_similarity" else np.eye(3)
+            if args.trajectory_alignment == "yaw_similarity":
+                pred_fit_points = pred_fit_points @ basis.T
             global_alignment_scale, global_alignment_rotation, global_alignment_translation = align_umeyama(
-                np.stack(global_gt_points, axis=0),
-                np.stack(global_pred_points, axis=0),
+                gt_fit_points,
+                pred_fit_points,
                 known_scale=False,
+                yaw_only=args.trajectory_alignment == "yaw_similarity",
+                up_axis=target_up,
             )
-        except ValueError:
+            if args.trajectory_alignment == "yaw_similarity":
+                global_alignment_rotation = global_alignment_rotation @ basis
+        except ValueError as exc:
+            print(f"[warn] trajectory alignment failed: {exc}", flush=True)
             global_alignment_points = 0
 
     trajectory_rows: list[dict[str, Any]] = []
@@ -404,8 +530,12 @@ def main() -> None:
         items = sorted(items, key=lambda item: item[0])
         frames = [frame for frame, _ in items]
         centers = np.stack([center for _, center in items], axis=0)
-        speed = trajectory_speed_stats(centers, fps)
-        accel = trajectory_acceleration_stats(centers, fps)
+        if args.trajectory_only:
+            speed = {"mean": float("nan"), "max": float("nan"), "std": float("nan")}
+            accel = {"mean": float("nan"), "max": float("nan"), "std": float("nan")}
+        else:
+            speed = trajectory_speed_stats(centers, fps)
+            accel = trajectory_acceleration_stats(centers, fps)
         expected_frames = set(range(min(frames), max(frames) + 1)) if frames else set()
         missing = len(expected_frames.difference(frames))
 
@@ -451,7 +581,8 @@ def main() -> None:
                 "acceleration_mean": accel["mean"],
                 "acceleration_max": accel["max"],
                 "acceleration_std": accel["std"],
-                "ate_alignment": "global_sim3_umeyama",
+                "ate_alignment": alignment_name,
+                "ate_alignment_up_axis": (args.alignment_up_axis or args.metadata_up_axis) if args.trajectory_alignment == "yaw_similarity" else None,
                 "ate_alignment_scope": "all_dynamic_object_trajectories",
                 "ate_alignment_num_points": global_alignment_points,
                 "ate_num_frames": len(common_frames),
@@ -464,7 +595,7 @@ def main() -> None:
                 "ate_translation_y": float(global_alignment_translation[1]),
                 "ate_translation_z": float(global_alignment_translation[2]),
                 "discrete_frechet_aligned": frechet,
-                "frechet_implementation": "curvesimilarities.dfd" if discrete_frechet_distance is not None else "unavailable",
+                "frechet_implementation": "curvesimilarities.dfd" if discrete_frechet_distance is not None else "builtin_discrete_frechet",
             }
         )
 
@@ -486,7 +617,14 @@ def main() -> None:
         "trajectory_ate_max_mean": mean_or_nan([float(row["ate_max"]) for row in trajectory_rows if np.isfinite(float(row["ate_max"]))]),
         "trajectory_discrete_frechet_aligned_mean": mean_or_nan([float(row["discrete_frechet_aligned"]) for row in trajectory_rows if np.isfinite(float(row["discrete_frechet_aligned"]))]),
         "trajectory_frame_indices_match_rate": finite_rate([bool(row["same_frame_indices_as_gt"]) for row in trajectory_rows if int(row["gt_num_frames"]) > 0]),
-        "trajectory_alignment": "global_sim3_umeyama",
+        "trajectory_alignment": alignment_name,
+        "trajectory_transform_json": str(args.trajectory_transform_json.expanduser().resolve()) if args.trajectory_transform_json else None,
+        "gt_glb_dir": str(args.gt_glb_dir.expanduser().resolve()) if args.gt_glb_dir else None,
+        "gt_frame_offset": args.gt_frame_offset,
+        "num_gt_glb_frames": len(gt_mesh_centers),
+        "trajectory_alignment_up_axis": (args.alignment_up_axis or args.metadata_up_axis) if args.trajectory_alignment == "yaw_similarity" else None,
+        "prediction_up_axis": args.up_axis,
+        "ground_truth_up_axis": args.metadata_up_axis,
         "trajectory_alignment_scope": "all_dynamic_object_trajectories",
         "trajectory_alignment_num_points": global_alignment_points,
         "trajectory_alignment_scale": global_alignment_scale,
@@ -495,7 +633,7 @@ def main() -> None:
         "trajectory_alignment_translation_z": float(global_alignment_translation[2]),
         "trajectory_alignment_rotation": global_alignment_rotation.tolist(),
     }
-    if not args.skip_basic_physics_summary:
+    if not args.skip_basic_physics_summary and not args.trajectory_only:
         summary.update(
             {
                 "floor_penetration_mean": mean_or_nan(penetration_values),

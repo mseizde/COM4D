@@ -1,5 +1,9 @@
 # Dataset Preprocessing
 
+COM4D training data should use a right-handed **+Y-up** stored coordinate
+system. A coordinate conversion does not semantically orient arbitrary imported
+assets: Objaverse and GSO objects still need review if canonical pose matters.
+
 ## 3D-FRONT
 
 ### Rendering
@@ -122,6 +126,38 @@ python datasets/preprocess/deformingthings_json.py \
         -o ./dataset_json/deformingthings.json --pretty
 ```
 
+To weight humanoids and animals independently during 4D training, split the
+global training set by category. Keeping the original ordered 90/10 split
+prevents category-specific source loaders from accidentally pulling validation
+sequences into training:
+
+```sh
+python datasets/preprocess/split_deformingthings_manifest.py \
+    --input dataset_json/deformingthings.json \
+    --humanoids-output dataset_json/deformingthings_humanoids_train.json \
+    --animals-output dataset_json/deformingthings_animals_train.json \
+    --training-only --training-ratio 0.9 \
+    --pretty
+```
+
+The trainer accepts matching source, conditional-probability, and source
+training-ratio lists. For an equal humanoid / animal split within the 4D stream:
+
+```sh
+bash sh/train.sh 4 \
+    'train.dataset_4d_jsons=[/data/mseizde/com4d/COM4D/dataset_json/deformingthings_humanoids_train.json,/data/mseizde/com4d/COM4D/dataset_json/deformingthings_animals_train.json]' \
+    'train.dataset_4d_probs=[0.5,0.5]' \
+    'train.dataset_4d_training_ratios=[1.0,1.0]'
+```
+
+`train.dataset_4d_probs` is normalized and controls only which source supplies
+a step after the outer training mixture has selected 4D data.
+`train.dataset_4d_training_ratios` controls the ordered split inside each source;
+set it to `1.0` for manifests already restricted to global training IDs. The
+validation loader continues to use the original combined manifest and its
+original validation split. Existing configs that omit these options retain the
+original combined-manifest behavior.
+
 ## Objaverse
 
 Recommended raw GLB layout before scaling:
@@ -177,6 +213,103 @@ python datasets/preprocess/objaverse_json.py \
   --glb-root <objaverse-scaled-out-dir> \
   --output ./dataset_json/objaverse.json
 ```
+
+### Canonical Multi-view Training
+
+Render an ordered orbit from the same scaled GLBs used for point sampling, then
+write the frame-sequence manifest consumed by the physics/canonical loader:
+
+```sh
+python datasets/preprocess/render_multiview_orbit.py \
+  --input <objaverse-scaled-out-dir> \
+  --output <objaverse-multiview-render-dir> \
+  --num-views 16 --workers 4 --auto-exposure
+
+python datasets/preprocess/objaverse_json.py \
+  --preprocessed-root <objaverse-scaled-preprocessed-out-dir> \
+  --render-root <objaverse-multiview-render-dir> \
+  --glb-root <objaverse-scaled-out-dir> \
+  --image-glob 'render_*.png' \
+  --canonical-multiview \
+  --output ./dataset_json/objaverse_multiview_canonical.json
+```
+
+Use `--object-ids-file <accepted-ids.txt>` while rendering to restrict the data
+to reviewed, semantically upright assets. If an asset needs rotation, apply the
+same stored transform to its GLB, sampled points, and renders before including
+it; rotating only one representation creates inconsistent supervision.
+
+## HUMOTO
+
+Extract per-frame GLBs using the supplied FBX list, then render and sample the
+same GLBs. Split the job-index range across machines if needed:
+
+```sh
+bash datasets/preprocess/run_fbx_range.sh \
+  datasets/preprocess/humoto_fbx_jobs.txt \
+  <humoto-glb-root> <blender-executable> <first-job> <last-job> \
+  --start-frame 1 --end-frame 64
+
+python datasets/preprocess/render_fixed_cam.py \
+  --input <humoto-glb-root> \
+  --output <humoto-render-root> \
+  --workers 4 --auto-exposure
+
+python datasets/preprocess/mesh_to_point.py \
+  --input <humoto-glb-root> \
+  --output <humoto-points-root> \
+  --normalize 0 --workers 4 \
+  --part-mode humoto_actor_scene
+```
+
+`humoto_actor_scene` saves stable actor and non-actor parts. Use the default
+`raw` mode instead when this split is not wanted. Finally pair the frames with
+the original action YAML metadata:
+
+```sh
+python datasets/preprocess/humoto_json.py \
+  --preprocessed-root <humoto-points-root> \
+  --render-root <humoto-render-root> \
+  --yaml-root <humoto-yaml-root> \
+  --output ./dataset_json/humoto.json \
+  --strict --pretty
+```
+
+HUMOTO currently has no explicit coordinate-convention field in its manifest.
+Verify the extracted GLBs are +Y-up before mixing a newly processed copy with
+the datasets below.
+
+To export occlusion-aware, per-part visible masks from the same fixed camera
+used by `render_fixed_cam.py`, run:
+
+```sh
+python datasets/preprocess/render_humoto_visible_masks.py \
+  --input <humoto-glb-root> \
+  --output <humoto-output-root>
+```
+
+The output is `<humoto-output-root>/masks_visible/<sample>/<part>/frame_XXXX.png`.
+Each non-actor GLB geometry is a separate part, while all actor geometry
+(including eyes) is grouped under `human`. The script uses the group-level
+camera fit from `render_fixed_cam.py`, computes full-scene depth, and retains
+only pixels where each part is visible. Existing masks are skipped; pass
+`--overwrite` to regenerate them. The default depth tolerance is `1e-4` scene
+units and can be adjusted with `--depth-tolerance`.
+
+To audit which parts move across a sequence and save a JSON classification:
+
+```sh
+python datasets/preprocess/audit_humoto_part_motion.py \
+  --input <humoto-glb-root> \
+  --output <humoto-output-root>/part_motion_audit.json \
+  --motion-threshold-m 0.01
+```
+
+This compares world-space geometry across the baked-frame GLBs. The human,
+including eyes, is always labeled dynamic. Other parts are dynamic if their
+centroid or mean corresponding-vertex displacement reaches the threshold;
+the report includes these measurements so classifications can be reviewed.
+The threshold is a heuristic for this sequence, not an authored HUMOTO label.
 
 
 ## Synthetic Physics
@@ -243,6 +376,79 @@ micromamba run -n com4d python datasets/synthetic/physics/preprocess_physics_out
 
 This writes normalized frame GLBs, `points.npy`, copied RGB frames, mask paths, visibility fields, object poses, and a training manifest. The generated cuboid objects are named `rigid_0`. With `--include-static-parts`, all non-dynamic render objects are included after dynamic parts, so support names such as `table`, `ramp`, `wall`, `occluder_box`, and `floor` can be supervised when present in metadata.
 
+### Convert Physics To The Training Coordinate System
+
+The simulator is +Z-up. Materialize each finished manifest in +Y-up before
+training:
+
+```sh
+python scripts/migrate_physics_zup_to_yup.py \
+  --input-manifest dataset_json/<physics-source>.json \
+  --output-manifest dataset_json/<physics-source>_yup.json \
+  --output-root /mnt/mocap_b/work/com4d/datasets/processed/physics/<physics-source>_yup
+```
+
+The migration writes converted frame and canonical point clouds under
+`--output-root`, and converts normals, translations, XYZW object-to-world
+quaternions, linear/angular velocities, and embedded camera/world vectors in
+the new manifest. RGB and masks are reused because their pixels do not change.
+The original simulator metadata remains a +Z-up provenance link.
+
+Use the same procedure for procedural and GSO physics manifests. For GSO this
+fixes the global basis only; it does not repair an asset that was already
+sideways or semantically misoriented in its source mesh.
+
+### GSO Physics
+
+The checked-in wrapper generates, preprocesses, and border-cleans the focused
+Kubric/GSO source. Review its paths first, then run it and convert its output
+manifest to +Y-up with the command above:
+
+```sh
+bash sh/regenerate_gso_focused_v2.sh
+
+python scripts/migrate_physics_zup_to_yup.py \
+  --input-manifest dataset_json/physics_kubric_gso_300_v2_focused_masks_clean.json \
+  --output-manifest dataset_json/physics_kubric_gso_300_v2_focused_masks_clean_yup.json \
+  --output-root /mnt/mocap_b/work/com4d/datasets/processed/physics/processed_kubric_gso_300_v2_focused_yup
+```
+
+Audit only the GSO assets actually referenced by a processed training root:
+
+```sh
+python scripts/render_gso_canonical_audit.py \
+  --processed-root /mnt/mocap_b/work/com4d/datasets/processed/physics/processed_kubric_gso_300_v2_focused \
+  --output-root /mnt/mocap_b/work/com4d/datasets/processed/physics/gso_canonical_audit
+```
+
+This writes six-view, axis-labelled contact sheets and an editable
+`gso_canonical_orientation_decisions.json`. Reruns preserve existing decisions
+and skip existing sheets. After editing, validate the file with the same command
+plus `--validate-only`.
+
+Preview the reviewed rotations in a separate directory before changing training
+targets:
+
+```sh
+python scripts/render_gso_canonical_audit.py \
+  --processed-root /mnt/mocap_b/work/com4d/datasets/processed/physics/processed_kubric_gso_300_v2_focused \
+  --output-root /mnt/mocap_b/work/com4d/datasets/processed/physics/gso_canonical_audit_corrected \
+  --decisions /mnt/mocap_b/work/com4d/datasets/processed/physics/gso_canonical_audit/gso_canonical_orientation_decisions.json \
+  --apply-decisions --tile-size 256
+```
+
+After accepting the previews, materialize corrected canonical surfaces and
+inverse-adjusted object-to-world rotations. World-frame surfaces, RGB, masks,
+cameras, translations, and world velocities are reused unchanged:
+
+```sh
+python scripts/apply_gso_canonical_orientations.py \
+  --input-manifest dataset_json/physics_kubric_gso_300_v2_focused_masks_clean_rigid_yup.json \
+  --decisions /mnt/mocap_b/work/com4d/datasets/processed/physics/gso_canonical_audit/gso_canonical_orientation_decisions.json \
+  --output-manifest dataset_json/physics_kubric_gso_300_v2_focused_masks_clean_rigid_yup_semantic.json \
+  --output-root /mnt/mocap_b/work/com4d/datasets/processed/physics/processed_kubric_gso_300_v2_focused_yup_semantic
+```
+
 ### Filter Bad Frames
 
 Filter border-touching dynamic objects after preprocessing. The cleaner defaults to `ball_`, so pass `--object-prefix rigid_` for cuboids.
@@ -272,6 +478,10 @@ train.physics_dataset_max_num_frames='[null,null,4]' \
 train.physics_dataset_surface_num_points='[32768,32768,204800]' \
 train.physics_dataset_include_object_name_prefixes='[[ball_],[rigid_],[]]'
 ```
+
+Use the `_yup.json` physics manifests in actual training commands. Canonical
+Objaverse multi-view data can be added as another source with
+`physics_dataset_num_spatial_parts=1` and object-mask conditioning disabled.
 
 Use `[[rigid_]]` to train only the moving cuboid. Use `[]` for the cuboid source when you intentionally want static support geometry in the spatio-temporal grid too; then check `max_num_spatial_parts` and `max_num_parts`.
 
@@ -353,7 +563,10 @@ If you have done all the steps correctly and without errors, you should have the
 dataset_json/
 ├── 3dfront.json            # Static multi-object indoor scenes
 ├── deformingthings.json    # Single-object temporal deformations
-└── objaverse.json          # Large-scale object-centric 3D assets
+├── humoto.json             # Human-object temporal interactions
+├── objaverse.json          # Static object-centric assets
+├── objaverse_multiview_canonical.json
+└── <physics-source>_yup.json
 ```
 
 If you encounter any issues, feel free to open an issue.

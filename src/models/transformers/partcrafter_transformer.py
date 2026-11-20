@@ -123,7 +123,7 @@ from diffusers.utils.torch_utils import maybe_allow_in_graph
 from torch import nn
 
 from ..object_memory import (
-    CanonicalObjectMemory, ObjectMemoryState, ObjectPosePredictionHead,
+    CanonicalObjectMemory, ObjectKinematicsPredictionHead, ObjectMemoryState, ObjectPosePredictionHead,
 )
 
 from ..attention_processor import (
@@ -412,6 +412,7 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         enable_joint_relation_bias: bool = False,
         enable_training_inference_state_emulation: bool = False,
         enable_instance_type_embedding: bool = False,
+        enable_motion_type_embedding: bool = False,
         enable_object_id_embedding: bool = False,
         max_object_ids: int = 32,
         enable_camera_time_conditioning: bool = False,
@@ -423,6 +424,20 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         enable_object_pose_prediction: bool = False,
         object_pose_hidden_dim: Optional[int] = None,
         object_pose_predict_scale: bool = False,
+        enable_canonical_pose_conditioning: bool = False,
+        canonical_pose_attention_dim: int = 256,
+        canonical_pose_attention_heads: int = 8,
+        enable_pose_image_conditioning: bool = False,
+        pose_attention_dim: int = 256,
+        pose_attention_heads: int = 8,
+        enable_pose_full_frame_conditioning: bool = False,
+        enable_pose_temporal_image_conditioning: bool = False,
+        enable_pose_mask_conditioning: bool = False,
+        pose_mask_feature_dim: int = 6,
+        enable_pose_camera_conditioning: bool = False,
+        enable_pose_timestep_conditioning: bool = False,
+        enable_object_velocity_prediction: bool = False,
+        object_velocity_hidden_dim: Optional[int] = None,
     ):
         super().__init__()
 
@@ -480,10 +495,27 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             self.object_memory = CanonicalObjectMemory(width, memory_heads)
         self.enable_object_pose_prediction = bool(enable_object_pose_prediction)
         self.object_pose_predict_scale = bool(object_pose_predict_scale)
+        self.enable_canonical_pose_conditioning = bool(enable_canonical_pose_conditioning)
+        self.enable_pose_image_conditioning = bool(enable_pose_image_conditioning)
+        self.enable_object_velocity_prediction = bool(enable_object_velocity_prediction)
         if self.enable_object_pose_prediction:
             self.object_pose_head = ObjectPosePredictionHead(
-                width, object_pose_hidden_dim, predict_scale=self.object_pose_predict_scale
+                width, object_pose_hidden_dim, predict_scale=self.object_pose_predict_scale,
+                canonical_channels=(in_channels if self.enable_canonical_pose_conditioning else None),
+                canonical_attention_dim=canonical_pose_attention_dim,
+                canonical_attention_heads=canonical_pose_attention_heads,
+                pose_image_channels=(cross_attention_dim if self.enable_pose_image_conditioning else None),
+                pose_attention_dim=pose_attention_dim,
+                pose_attention_heads=pose_attention_heads,
+                pose_mask_feature_dim=(pose_mask_feature_dim if enable_pose_mask_conditioning else 0),
+                enable_pose_full_frame_conditioning=enable_pose_full_frame_conditioning,
+                enable_pose_temporal_image_conditioning=enable_pose_temporal_image_conditioning,
+                enable_pose_camera_conditioning=enable_pose_camera_conditioning,
+                pose_camera_dim=camera_condition_dim,
+                enable_pose_timestep_conditioning=enable_pose_timestep_conditioning,
             )
+        if self.enable_object_velocity_prediction:
+            self.object_velocity_head = ObjectKinematicsPredictionHead(width, object_velocity_hidden_dim)
 
         time_embed_dim, timestep_input_dim = self._set_time_proj(
             "positional",
@@ -537,6 +569,12 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             print("Using instance type embedding")
             self.instance_type_embedding = nn.Embedding(2, self.inner_dim)
             self.instance_type_embedding.weight.data.normal_(mean=0.0, std=0.02)
+
+        self.enable_motion_type_embedding = bool(enable_motion_type_embedding)
+        if self.enable_motion_type_embedding:
+            print("Using physical motion type embedding (static/rigid/deformable)")
+            self.motion_type_embedding = nn.Embedding(3, self.inner_dim)
+            self.motion_type_embedding.weight.data.normal_(mean=0.0, std=0.02)
 
         self.enable_object_id_embedding = enable_object_id_embedding
         self.max_object_ids = int(max_object_ids)
@@ -678,7 +716,7 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             temporal_global_attn_block_ids=list(self.temporal_global_attn_block_ids),
         )
 
-        valid_mixing_modes = {"inference_emulation", "joint"}
+        valid_mixing_modes = {"inference_emulation", "inference_matrix", "joint"}
         if mixing_mode in {"spatial_temporal", "temporal_spatial"}:
             raise ValueError(
                 f"mixing_mode={mixing_mode!r} has been removed because it was an alias "
@@ -1219,6 +1257,11 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         frame_time: Optional[torch.Tensor] = None,
         has_camera: Optional[torch.Tensor] = None,
         physics_context: Optional[torch.Tensor] = None,
+        canonical_pose_latents: Optional[torch.Tensor] = None,
+        pose_image_tokens: Optional[torch.Tensor] = None,
+        pose_full_image_tokens: Optional[torch.Tensor] = None,
+        pose_mask_features: Optional[torch.Tensor] = None,
+        motion_type_ids: Optional[torch.Tensor] = None,
         object_memory: Optional[ObjectMemoryState] = None,
         memory_evidence: Optional[torch.Tensor] = None,
         memory_visibility: Optional[torch.Tensor] = None,
@@ -1244,6 +1287,19 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         return_dict: bool
             Whether to return a dictionary.
         """
+
+        matrix_training = (attention_kwargs or {}).get("inference_matrix")
+        if matrix_training is not None:
+            from ...utils.inference_matrix_training import matrix_training_forward
+
+            if object_memory is not None or return_representation_features:
+                raise ValueError("inference_matrix does not support memory or representation auxiliaries")
+            sample = matrix_training_forward(
+                self, hidden_states, timestep,
+                encoder_hidden_states_temporal if encoder_hidden_states_temporal is not None else encoder_hidden_states,
+                encoder_hidden_states_spatial, matrix_training,
+            )
+            return Transformer1DModelOutput(sample=sample) if return_dict else (sample,)
 
         if attention_kwargs is not None:
             attention_kwargs = attention_kwargs.copy()
@@ -1280,6 +1336,9 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         num_frames_kw = attention_kwargs.get("num_frames", None)
         num_parts_kw = attention_kwargs.get("num_parts", None)
         mixing_mode = attention_kwargs.get("mixing_mode", getattr(self, "mixing_mode", "inference_emulation"))
+        # Non-physics batches and ordinary validation retain the original path.
+        if mixing_mode == "inference_matrix":
+            mixing_mode = "inference_emulation"
         if self.training and self.enable_training_inference_state_emulation:
             mixing_mode = "inference_emulation"
         if mixing_mode in {"spatial_temporal", "temporal_spatial"}:
@@ -1363,6 +1422,19 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             )
             if type_embed is not None and type_embed.shape[0] == hidden_states.shape[0]:
                 hidden_states = hidden_states + type_embed.unsqueeze(dim=1)
+
+        if self.enable_motion_type_embedding:
+            if motion_type_ids is None:
+                motion_type_ids = torch.full(
+                    (hidden_states.shape[0],), 2, device=hidden_states.device, dtype=torch.long
+                )
+            motion_type_ids = motion_type_ids.to(hidden_states.device, torch.long).reshape(-1)
+            if motion_type_ids.shape[0] != hidden_states.shape[0]:
+                raise ValueError(
+                    f"motion_type_ids has {motion_type_ids.shape[0]} entries for "
+                    f"{hidden_states.shape[0]} latent banks"
+                )
+            hidden_states = hidden_states + self.motion_type_embedding(motion_type_ids).unsqueeze(1)
 
         if self.enable_object_id_embedding:
             object_lengths = None
@@ -1647,9 +1719,33 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         # final layer
         hidden_states = self.norm_out(hidden_states)
         hidden_states = hidden_states[:, -T:]  # (N, T, D)
+        pose_features = hidden_states
+        # Inference callers already provide DINO conditions through the normal
+        # encoder arguments.  Reuse them by default so enabling the optional
+        # pose branch does not require every pipeline call site to change.
+        if self.enable_pose_image_conditioning and pose_image_tokens is None:
+            pose_image_tokens = encoder_hidden_states
+            if pose_full_image_tokens is None:
+                pose_full_image_tokens = encoder_hidden_states_spatial
         object_pose = (
-            self.object_pose_head(hidden_states)
+            self.object_pose_head(
+                hidden_states, canonical_pose_latents,
+                image_tokens=pose_image_tokens,
+                full_image_tokens=pose_full_image_tokens,
+                mask_features=pose_mask_features,
+                camera_params=camera_params,
+                timestep=timestep,
+                num_frames=(attention_kwargs or {}).get("num_frames"),
+                num_parts=(attention_kwargs or {}).get("num_parts"),
+            )
             if self.enable_object_pose_prediction else None
+        )
+        object_kinematics = (
+            self.object_velocity_head(
+                self.object_pose_head.canonical_conditioner(pose_features, canonical_pose_latents)
+                if canonical_pose_latents is not None and self.enable_canonical_pose_conditioning
+                else pose_features
+            ) if self.enable_object_velocity_prediction else None
         )
         hidden_states = self.proj_out(hidden_states)
 
@@ -1666,6 +1762,8 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             sample=hidden_states,
             object_memory=active_object_memory,
             object_pose=object_pose,
+            object_kinematics=object_kinematics,
+            pose_features=pose_features,
             representation_features=representation_features,
         )
     
@@ -1934,6 +2032,11 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         # M: Spatial dimension, e.g. number of parts
         # N: Temporal dimension, e.g. number of frames
         M, N, T, _ = hidden_states_matrix.shape
+        if self.enable_frame_embedding and N > self.frame_embedding.num_embeddings:
+            raise ValueError(
+                f"Matrix context has {N} frames including history, but the model has "
+                f"{self.frame_embedding.num_embeddings} frame embeddings"
+            )
         if spatial_cutoff is None:
             spatial_cutoff = bool(cutoff)
         if temporal_cutoff is None:
@@ -1983,28 +2086,48 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
 
         skips = defaultdict(list)
 
+        def run_block(block, states, condition, time_embedding, skip, kwargs):
+            matrix_processors = (block.attn1.processor, block.attn2.processor)
+            def apply(states, condition, time_embedding, skip):
+                previous = (block.attn1.processor, block.attn2.processor)
+                try:
+                    block.attn1.set_processor(matrix_processors[0])
+                    block.attn2.set_processor(matrix_processors[1])
+                    return block(
+                        states, encoder_hidden_states=condition, temb=time_embedding,
+                        image_rotary_emb=image_rotary_emb, skip=skip,
+                        attention_kwargs=kwargs,
+                    )
+                finally:
+                    block.attn1.set_processor(previous[0])
+                    block.attn2.set_processor(previous[1])
+            if self.training and self.gradient_checkpointing and torch.is_grad_enabled():
+                return torch.utils.checkpoint.checkpoint(
+                    apply, states, condition, time_embedding, skip, use_reentrant=False,
+                )
+            return apply(states, condition, time_embedding, skip)
+
         for layer, block in enumerate(self.blocks):
             self.set_block_attn_processor(layer, PartFrameCrafterAttnProcessor())
 
             if layer in self.spatial_global_attn_block_ids:
 
+                columns = []
                 for col in range(N):
                     hidden_states = hidden_states_matrix[:, col, :, :]  # (M, T+1, D)
                     encoder_hidden_states = encoder_hidden_states_matrix_spatial[:, col, :, :]
                     
-                    hidden_states = block(
-                        hidden_states,
-                        encoder_hidden_states=encoder_hidden_states,
-                        temb=temb[:, col, :, :],
-                        image_rotary_emb=image_rotary_emb,
-                        skip=None if layer <= self.config.num_layers // 2 else skips[f"spatial_{col}"].pop(),
-                        attention_kwargs={"num_parts": M if not spatial_cutoff else None, "num_frames": None},
+                    hidden_states = run_block(
+                        block, hidden_states, encoder_hidden_states, temb[:, col, :, :],
+                        None if layer <= self.config.num_layers // 2 else skips[f"spatial_{col}"].pop(),
+                        {"num_parts": M if not spatial_cutoff else None, "num_frames": None},
                     )
 
                     if layer < self.config.num_layers // 2:
                         skips[f"spatial_{col}"].append(hidden_states)
 
-                    hidden_states_matrix[:, col, :, :] = hidden_states
+                    columns.append(hidden_states)
+                hidden_states_matrix = torch.stack(columns, dim=1)
 
                 if object_memory is not None and layer in self.object_memory_block_ids:
                     if not self.enable_object_memory:
@@ -2018,23 +2141,22 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
                 continue
 
             # temporal block
+            rows = []
             for row in range(M):
                 hidden_states = hidden_states_matrix[row, :, :, :]  # (N, T+1, D)
                 encoder_hidden_states = encoder_hidden_states_matrix_temporal[row, :, :, :]
 
-                hidden_states = block(
-                    hidden_states,
-                    encoder_hidden_states=encoder_hidden_states,
-                    temb=temb[row, :, :, :],
-                    image_rotary_emb=image_rotary_emb,
-                    skip=None if layer <= self.config.num_layers // 2 else skips[f"temporal_{row}"].pop(),
-                    attention_kwargs={"num_parts": None, "num_frames": (None if row < static_count or temporal_cutoff else N)},
+                hidden_states = run_block(
+                    block, hidden_states, encoder_hidden_states, temb[row, :, :, :],
+                    None if layer <= self.config.num_layers // 2 else skips[f"temporal_{row}"].pop(),
+                    {"num_parts": None, "num_frames": (None if row < static_count or temporal_cutoff else N)},
                 )
 
                 if layer < self.config.num_layers // 2:
                     skips[f"temporal_{row}"].append(hidden_states)
 
-                hidden_states_matrix[row, :, :, :] = hidden_states    
+                rows.append(hidden_states)
+            hidden_states_matrix = torch.stack(rows, dim=0)
 
             if object_memory is not None and layer in self.object_memory_block_ids:
                 if not self.enable_object_memory:
@@ -2046,13 +2168,11 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
                 state = torch.cat((state[..., :1, :], state_tokens), dim=-2)
                 hidden_states_matrix = state.squeeze(0).permute(1, 0, 2, 3)
 
-        hidden_states_matrix_ = hidden_states_matrix.clone()
-        hidden_states_matrix = torch.zeros((M, N, T, self.out_channels), dtype=hidden_states_matrix_.dtype, device=hidden_states_matrix_.device)
-
-        # final layer
-        for i in range(M):
-            hidden_states_matrix_[i] = self.norm_out(hidden_states_matrix_[i])
-            hidden_states_matrix[i] = self.proj_out(hidden_states_matrix_[i][:, -T:])
+        # Avoid modifying views saved for backward; this path is also used in training.
+        hidden_states_matrix = torch.stack([
+            self.proj_out(self.norm_out(hidden_states_matrix[i])[:, -T:])
+            for i in range(M)
+        ])
 
         if not return_dict:
             if object_memory is not None:

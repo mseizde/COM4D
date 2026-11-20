@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 import trimesh
+from scipy.optimize import least_squares
+from sklearn.neighbors import NearestNeighbors
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +32,7 @@ from src.utils.metric_utils import (  # noqa: E402
     load_mesh_or_scene,
     scene_to_single_mesh,
     similarity_transform_umeyama,
+    up_axis_conversion,
 )
 
 
@@ -38,15 +41,28 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--pred-dir", type=Path, required=True, help="COM4D inference output directory.")
     ap.add_argument("--gt-dir", type=Path, required=True, help="Ground-truth GLB root.")
     ap.add_argument("--output-dir", type=Path, default=None, help="Defaults to <pred-dir>/eval_reconstruction.")
+    ap.add_argument(
+        "--fixed-fit-transforms-json", type=Path, default=None,
+        help="Reuse prediction_transform and ground_truth_transform from a first-frame fit sidecar; no alignment is refit.",
+    )
+    ap.add_argument("--gt-frame-offset", type=int, default=0,
+                    help="Subtract this value from GT frame indices before matching prediction frames.")
     ap.add_argument("--num-samples", type=int, default=10000)
     ap.add_argument("--threshold", type=float, default=0.1)
     ap.add_argument("--metric", default="l2")
+    ap.add_argument("--core-metrics-only", action="store_true",
+                    help="Compute CD, F-score, and voxel IoU only; omit bbox IoU and overlap-volume metrics.")
     ap.add_argument("--iou-num-grids", type=int, default=64)
     ap.add_argument("--iou-scale", type=float, default=2.0)
     ap.add_argument(
         "--skip-raw-metrics",
         action="store_true",
         help="With alignment enabled, compute only aligned reconstruction metrics.",
+    )
+    ap.add_argument(
+        "--alignment-only",
+        action="store_true",
+        help="Fit and save the prediction-to-GT transform, then exit without per-frame reconstruction metrics.",
     )
     ap.add_argument("--skip-voxel-iou", action="store_true", help="Skip voxelization and report voxel IoU as NaN.")
     ap.add_argument(
@@ -69,10 +85,50 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument(
         "--alignment",
-        choices=("none", "translation", "similarity", "first_frame_similarity"),
+        choices=("none", "translation", "similarity", "yaw_similarity", "first_frame_similarity", "multi_anchor_similarity"),
         default="none",
-        help="Optional transform from predicted coordinates to GT coordinates. first_frame_similarity matches the COM4D paper protocol.",
+        help=(
+            "Optional global transform from predicted coordinates to GT coordinates. "
+            "similarity fits full trajectory Sim(3); yaw_similarity fits translation, scale, and yaw. "
+            "first_frame_similarity matches the COM4D paper protocol; "
+            "multi_anchor_similarity robustly fits one Sim(3) from several frames."
+        ),
     )
+    ap.add_argument(
+        "--alignment-up-axis", choices=("x", "y", "z"), default="y",
+        help="Target/GT up axis for yaw_similarity.",
+    )
+    ap.add_argument(
+        "--alignment-initial-transform-json", type=Path, default=None,
+        help=("Optional reconstruction metrics JSON whose pred_to_gt_transform initializes "
+              "first_frame_similarity ICP."),
+    )
+    ap.add_argument(
+        "--alignment-icp-rotation", choices=("full", "yaw"), default="full",
+        help="Rotation freedom for first_frame_similarity ICP; yaw mode restricts updates to the configured up axis.",
+    )
+    ap.add_argument(
+        "--alignment-icp-max-correspondence-distance", type=float, default=0.1,
+        help="Reject first-frame ICP nearest-neighbor matches beyond this distance (used by yaw-constrained ICP).",
+    )
+    ap.add_argument(
+        "--alignment-icp-max-iterations", type=int, default=2000,
+        help="Maximum updates for yaw-constrained first-frame ICP.",
+    )
+    ap.add_argument(
+        "--alignment-icp-tolerance", type=float, default=1e-6,
+        help="Absolute RMSE change threshold for yaw-constrained first-frame ICP.",
+    )
+    ap.add_argument(
+        "--alignment-icp-robust-loss-scale", type=float, default=0.05,
+        help="Soft-L1 residual scale in scene units for yaw-constrained first-frame ICP.",
+    )
+    ap.add_argument("--alignment-icp-scale-min-ratio", type=float, default=0.8,
+                    help="Minimum uniform-scale ratio to the ICP initializer in yaw-constrained mode.")
+    ap.add_argument("--alignment-icp-scale-max-ratio", type=float, default=1.5,
+                    help="Maximum uniform-scale ratio to the ICP initializer in yaw-constrained mode.")
+    ap.add_argument("--pred-up-axis", choices=("x", "y", "z"), default="y", help="Prediction coordinate up axis before alignment.")
+    ap.add_argument("--gt-up-axis", choices=("x", "y", "z"), default="y", help="GT coordinate up axis before alignment.")
     ap.add_argument(
         "--object-assignment",
         choices=("fixed", "best"),
@@ -92,7 +148,40 @@ def parse_args() -> argparse.Namespace:
         "--alignment-samples-per-frame",
         type=int,
         default=1024,
-        help="Number of deterministic mesh points used by first_frame_similarity alignment.",
+        help="Number of deterministic mesh points used per frame by geometry-based alignment.",
+    )
+    ap.add_argument(
+        "--alignment-anchor-count",
+        type=int,
+        default=3,
+        help="Number of frames used by multi_anchor_similarity.",
+    )
+    ap.add_argument(
+        "--alignment-anchor-policy",
+        choices=("early", "early_uniform", "uniform"),
+        default="early_uniform",
+        help=(
+            "Select the first K frames, K frames spread across the first quarter, "
+            "or K frames spread across the complete sequence."
+        ),
+    )
+    ap.add_argument(
+        "--alignment-trim-fraction",
+        type=float,
+        default=0.2,
+        help="Worst per-frame correspondence fraction discarded by multi_anchor_similarity.",
+    )
+    ap.add_argument(
+        "--alignment-max-iterations",
+        type=int,
+        default=30,
+        help="Maximum robust ICP iterations per initialization for multi_anchor_similarity.",
+    )
+    ap.add_argument(
+        "--alignment-rotation-starts",
+        choices=("identity", "cube24"),
+        default="cube24",
+        help="Rotation initializations used by multi_anchor_similarity.",
     )
     ap.add_argument(
         "--pred-scene-glob",
@@ -456,10 +545,13 @@ def metadata_primitive_specs(root: Path) -> tuple[dict[int, list[tuple[str, trim
     return scene_frames, {object_id: frames for object_id, frames in object_tracks.items() if frames}
 
 
-def frame_paths(root: Path, pattern: str) -> dict[int, Path]:
+def frame_paths(root: Path, pattern: str, include_object_tracks: bool = False) -> dict[int, Path]:
+    root = root.expanduser().resolve()
     paths = {}
     for path in sorted(root.glob(pattern)):
-        if any(parent.name.startswith("object_") for parent in path.parents):
+        if not include_object_tracks and any(
+            parent != root and parent.name.startswith("object_") for parent in path.parents
+        ):
             continue
         idx = frame_index(path)
         if idx is not None and idx not in paths and path_has_mesh_geometry(path):
@@ -591,7 +683,178 @@ def collect_first_frame_point_clouds(
     return np.concatenate(pred_points, axis=0), np.concatenate(gt_points, axis=0)
 
 
-def first_frame_similarity_transform(pred_points: np.ndarray, gt_points: np.ndarray) -> np.ndarray:
+def select_anchor_frames(frames: list[int], count: int, policy: str) -> list[int]:
+    frames = sorted(set(frames))
+    if count <= 0:
+        raise ValueError("alignment anchor count must be positive")
+    if len(frames) <= count:
+        return frames
+    if policy == "early":
+        return frames[:count]
+    candidates = frames
+    if policy == "early_uniform":
+        early_count = max(count, int(np.ceil(len(frames) * 0.25)))
+        candidates = frames[:early_count]
+    indices = np.linspace(0, len(candidates) - 1, count, dtype=np.int64)
+    return [candidates[int(index)] for index in sorted(set(indices.tolist()))]
+
+
+def collect_multi_anchor_point_clouds(
+    pred_scenes: dict[int, Path],
+    gt_scenes: dict[int, Path],
+    gt_metadata_scenes: dict[int, list[tuple[Path, Path, str]]],
+    pred_tracks: dict[str, dict[int, Path]],
+    gt_tracks: dict[str, dict[int, Path | tuple[Path, Path, str]]],
+    assignment: dict[str, str],
+    max_points: int,
+    anchor_count: int,
+    anchor_policy: str,
+) -> tuple[list[tuple[int, np.ndarray, np.ndarray]], list[int]]:
+    scene_frames = sorted(set(pred_scenes).intersection(gt_scenes))
+    metadata_frames = sorted(set(pred_scenes).intersection(gt_metadata_scenes))
+    available_scene_frames = sorted(set(scene_frames + metadata_frames))
+    if available_scene_frames:
+        anchor_frames = select_anchor_frames(available_scene_frames, anchor_count, anchor_policy)
+        pairs = []
+        for frame in anchor_frames:
+            pred_points = mesh_points_from_path(pred_scenes[frame], max_points)
+            if frame in gt_scenes:
+                gt_points = mesh_points_from_path(gt_scenes[frame], max_points)
+            else:
+                gt_points = deterministic_mesh_points(load_gt_scene(gt_metadata_scenes[frame]), max_points)
+            if len(pred_points) and len(gt_points):
+                pairs.append((frame, pred_points, gt_points))
+        return pairs, [frame for frame, _, _ in pairs]
+
+    common_by_frame: dict[int, list[tuple[str, str]]] = {}
+    for pred_id, gt_id in sorted(assignment.items()):
+        pred_frames = pred_tracks.get(pred_id, {})
+        gt_frames = gt_tracks.get(gt_id, {})
+        for frame in sorted(set(pred_frames).intersection(gt_frames)):
+            common_by_frame.setdefault(frame, []).append((pred_id, gt_id))
+    anchor_frames = select_anchor_frames(list(common_by_frame), anchor_count, anchor_policy)
+    pairs = []
+    for frame in anchor_frames:
+        object_pairs = common_by_frame[frame]
+        per_object_points = max(16, max_points // max(1, len(object_pairs)))
+        pred_parts = []
+        gt_parts = []
+        for pred_id, gt_id in object_pairs:
+            pred_parts.append(mesh_points_from_path(pred_tracks[pred_id][frame], per_object_points))
+            gt_parts.append(mesh_points_from_gt_spec(gt_tracks[gt_id][frame], per_object_points))
+        if pred_parts and gt_parts:
+            pairs.append((frame, np.concatenate(pred_parts), np.concatenate(gt_parts)))
+    return pairs, [frame for frame, _, _ in pairs]
+
+
+def proper_axis_rotations() -> list[np.ndarray]:
+    rotations = []
+    for axes in permutations(range(3)):
+        basis = np.eye(3, dtype=np.float64)[:, axes]
+        for signs in ((sx, sy, sz) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)):
+            rotation = basis @ np.diag(signs)
+            if np.linalg.det(rotation) > 0.0:
+                rotations.append(rotation)
+    return rotations
+
+
+def initial_similarity_transform(
+    frame_pairs: list[tuple[int, np.ndarray, np.ndarray]],
+    rotation: np.ndarray,
+) -> np.ndarray:
+    pred = np.concatenate([points for _, points, _ in frame_pairs], axis=0)
+    gt = np.concatenate([points for _, _, points in frame_pairs], axis=0)
+    pred_center = pred.mean(axis=0)
+    gt_center = gt.mean(axis=0)
+    pred_rms = float(np.sqrt(np.mean(np.sum((pred - pred_center) ** 2, axis=1))))
+    gt_rms = float(np.sqrt(np.mean(np.sum((gt - gt_center) ** 2, axis=1))))
+    scale = gt_rms / pred_rms if pred_rms > 1e-12 and gt_rms > 0.0 else 1.0
+    transform = np.eye(4, dtype=np.float64)
+    transform[:3, :3] = scale * rotation
+    transform[:3, 3] = gt_center - scale * (rotation @ pred_center)
+    return transform
+
+
+def trimmed_frame_correspondences(
+    frame_pairs: list[tuple[int, np.ndarray, np.ndarray]],
+    transform: np.ndarray,
+    trim_fraction: float,
+) -> tuple[np.ndarray, np.ndarray, float, int]:
+    src_rows = []
+    dst_rows = []
+    kept_distances = []
+    for _frame, pred_points, gt_points in frame_pairs:
+        transformed = transform_points(pred_points, transform)
+        nearest = NearestNeighbors(n_neighbors=1, algorithm="kd_tree").fit(gt_points)
+        distances, indices = nearest.kneighbors(transformed)
+        distances = distances[:, 0]
+        indices = indices[:, 0]
+        keep_count = max(3, int(np.ceil(len(distances) * (1.0 - trim_fraction))))
+        keep_count = min(keep_count, len(distances))
+        keep = np.argpartition(distances, keep_count - 1)[:keep_count]
+        src_rows.append(pred_points[keep])
+        dst_rows.append(gt_points[indices[keep]])
+        kept_distances.append(distances[keep])
+    src = np.concatenate(src_rows, axis=0)
+    dst = np.concatenate(dst_rows, axis=0)
+    distances = np.concatenate(kept_distances, axis=0)
+    return src, dst, float(np.sqrt(np.mean(distances ** 2))), len(distances)
+
+
+def multi_anchor_similarity_transform(
+    frame_pairs: list[tuple[int, np.ndarray, np.ndarray]],
+    trim_fraction: float,
+    max_iterations: int,
+    rotation_starts: str,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    if not frame_pairs:
+        return np.eye(4, dtype=np.float64), {
+            "cost": float("nan"), "iterations": 0, "num_correspondences": 0, "num_starts": 0
+        }
+    if not 0.0 <= trim_fraction < 1.0:
+        raise ValueError("alignment trim fraction must be in [0, 1)")
+    if max_iterations <= 0:
+        raise ValueError("alignment max iterations must be positive")
+
+    starts = [np.eye(3, dtype=np.float64)] if rotation_starts == "identity" else proper_axis_rotations()
+    best_transform = np.eye(4, dtype=np.float64)
+    best_cost = float("inf")
+    best_iterations = 0
+    best_correspondences = 0
+    for rotation in starts:
+        transform = initial_similarity_transform(frame_pairs, rotation)
+        previous_cost = float("inf")
+        iterations = 0
+        for iteration in range(max_iterations):
+            src, dst, cost, correspondence_count = trimmed_frame_correspondences(
+                frame_pairs, transform, trim_fraction
+            )
+            if len(src) < 3:
+                break
+            transform = similarity_transform_umeyama(src, dst)
+            iterations = iteration + 1
+            if np.isfinite(previous_cost) and abs(previous_cost - cost) <= 1e-7 * max(1.0, previous_cost):
+                break
+            previous_cost = cost
+        _src, _dst, cost, correspondence_count = trimmed_frame_correspondences(
+            frame_pairs, transform, trim_fraction
+        )
+        if cost < best_cost:
+            best_transform = transform
+            best_cost = cost
+            best_iterations = iterations
+            best_correspondences = correspondence_count
+    return best_transform, {
+        "cost": best_cost,
+        "iterations": best_iterations,
+        "num_correspondences": best_correspondences,
+        "num_starts": len(starts),
+    }
+
+
+def first_frame_similarity_transform(
+    pred_points: np.ndarray, gt_points: np.ndarray, initial_transform: np.ndarray | None = None,
+) -> np.ndarray:
     if len(pred_points) == 0 or len(gt_points) == 0:
         return np.eye(4, dtype=np.float64)
     try:
@@ -601,6 +864,7 @@ def first_frame_similarity_transform(pred_points: np.ndarray, gt_points: np.ndar
             threshold=1e-6,
             max_iterations=50,
             scale=True,
+            initial=np.eye(4, dtype=np.float64) if initial_transform is None else initial_transform,
         )
         return np.asarray(matrix, dtype=np.float64)
     except Exception:
@@ -610,6 +874,123 @@ def first_frame_similarity_transform(pred_points: np.ndarray, gt_points: np.ndar
         pred_idx = np.linspace(0, len(pred_points) - 1, count, dtype=np.int64)
         gt_idx = np.linspace(0, len(gt_points) - 1, count, dtype=np.int64)
         return similarity_transform_umeyama(pred_points[pred_idx], gt_points[gt_idx])
+
+
+def first_frame_yaw_icp_transform(
+    pred_points: np.ndarray,
+    gt_points: np.ndarray,
+    initial_transform: np.ndarray | None,
+    up_axis: str,
+    max_correspondence_distance: float,
+    max_iterations: int,
+    tolerance: float,
+    robust_loss_scale: float,
+    min_scale_ratio: float,
+    max_scale_ratio: float,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Refine a Sim(3) start with gated, robust, yaw-only point-to-point ICP."""
+    pred_points = np.asarray(pred_points, dtype=np.float64)
+    gt_points = np.asarray(gt_points, dtype=np.float64)
+    transform = np.eye(4, dtype=np.float64) if initial_transform is None else np.asarray(initial_transform, dtype=np.float64).copy()
+    if len(pred_points) < 3 or len(gt_points) < 3:
+        return transform, {"iterations": 0, "num_correspondences": 0, "final_rmse": float("nan"), "converged": False}
+
+    target_tree = NearestNeighbors(n_neighbors=1, algorithm="kd_tree").fit(gt_points)
+    up_index = {"x": 0, "y": 1, "z": 2}[up_axis]
+    i, j = (up_index + 1) % 3, (up_index + 2) % 3
+    initial_rotation = transform[:3, :3]
+    initial_scale = float(np.cbrt(abs(np.linalg.det(initial_rotation))))
+    if initial_scale <= 1e-12:
+        raise ValueError("Initial ICP transform has a singular scale")
+    initial_rotation = initial_rotation / initial_scale
+    params = np.array([
+        np.arctan2(initial_rotation[i, j], initial_rotation[i, i]),
+        np.log(initial_scale),
+        *transform[:3, 3],
+    ], dtype=np.float64)
+
+    def params_to_transform(values: np.ndarray) -> np.ndarray:
+        theta = float(values[0])
+        scale = float(np.exp(values[1]))
+        cosine, sine = np.cos(theta), np.sin(theta)
+        rotation = np.eye(3, dtype=np.float64)
+        rotation[i, i] = rotation[j, j] = cosine
+        rotation[i, j] = -sine
+        rotation[j, i] = sine
+        matrix = np.eye(4, dtype=np.float64)
+        matrix[:3, :3] = scale * rotation
+        matrix[:3, 3] = values[2:5]
+        return matrix
+
+    previous_rmse = float("inf")
+    converged = False
+    inlier_count = 0
+    source_to_target_count = 0
+    target_to_source_count = 0
+    final_rmse = float("nan")
+    iterations = 0
+    for iteration in range(max_iterations):
+        transformed = transform_points(pred_points, transform)
+        forward_distances, forward_indices = target_tree.kneighbors(transformed)
+        forward_distances = forward_distances[:, 0]
+        forward_indices = forward_indices[:, 0]
+        forward_keep = forward_distances <= max_correspondence_distance
+
+        source_tree = NearestNeighbors(n_neighbors=1, algorithm="kd_tree").fit(transformed)
+        reverse_distances, reverse_indices = source_tree.kneighbors(gt_points)
+        reverse_distances = reverse_distances[:, 0]
+        reverse_indices = reverse_indices[:, 0]
+        reverse_keep = reverse_distances <= max_correspondence_distance
+        source_to_target_count = int(forward_keep.sum())
+        target_to_source_count = int(reverse_keep.sum())
+        inlier_count = source_to_target_count + target_to_source_count
+        if inlier_count < 3:
+            break
+
+        source_inliers = np.concatenate((pred_points[forward_keep], pred_points[reverse_indices[reverse_keep]]), axis=0)
+        target_inliers = np.concatenate((gt_points[forward_indices[forward_keep]], gt_points[reverse_keep]), axis=0)
+
+        def residuals(values: np.ndarray) -> np.ndarray:
+            candidate = params_to_transform(values)
+            return (transform_points(source_inliers, candidate) - target_inliers).reshape(-1)
+
+        fit = least_squares(
+            residuals,
+            params,
+            bounds=(
+                np.array([-np.inf, np.log(initial_scale * min_scale_ratio), -np.inf, -np.inf, -np.inf]),
+                np.array([np.inf, np.log(initial_scale * max_scale_ratio), np.inf, np.inf, np.inf]),
+            ),
+            loss="soft_l1",
+            f_scale=robust_loss_scale,
+            max_nfev=100,
+        )
+        params = fit.x
+        updated = params_to_transform(params)
+        residual = transform_points(source_inliers, updated) - target_inliers
+        final_rmse = float(np.sqrt(np.mean(np.sum(residual * residual, axis=1))))
+        iterations = iteration + 1
+        transform = updated
+        if np.isfinite(previous_rmse) and abs(previous_rmse - final_rmse) <= tolerance:
+            converged = True
+            break
+        previous_rmse = final_rmse
+
+    return transform, {
+        "iterations": iterations,
+        "num_correspondences": inlier_count,
+        "source_to_target_correspondences": source_to_target_count,
+        "target_to_source_correspondences": target_to_source_count,
+        "final_rmse": final_rmse,
+        "converged": converged,
+        "max_correspondence_distance": float(max_correspondence_distance),
+        "robust_loss": "soft_l1",
+        "robust_loss_scale": float(robust_loss_scale),
+        "rotation_constraint": "yaw",
+        "scale_constraint": "uniform",
+        "scale_bounds_relative_to_initial": [float(min_scale_ratio), float(max_scale_ratio)],
+        "correspondence_mode": "bidirectional",
+    }
 
 
 def translation_transform(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
@@ -701,17 +1082,28 @@ def collect_scene_center_pairs(
     return np.asarray(pred_centers, dtype=np.float64), np.asarray(gt_centers, dtype=np.float64)
 
 
-def alignment_transform(method: str, pred_points: np.ndarray, gt_points: np.ndarray) -> np.ndarray:
+def alignment_transform(
+    method: str, pred_points: np.ndarray, gt_points: np.ndarray, up_axis: str = "y",
+    pred_up_axis: str = "y", gt_up_axis: str = "y",
+    initial_transform: np.ndarray | None = None,
+) -> np.ndarray:
     if method == "none":
         return np.eye(4, dtype=np.float64)
     if len(pred_points) == 0 or len(gt_points) == 0:
         return np.eye(4, dtype=np.float64)
     if method == "translation":
         return translation_transform(pred_points, gt_points)
-    if method == "similarity":
+    if method in ("similarity", "yaw_similarity"):
+        if method == "yaw_similarity":
+            basis = up_axis_conversion(pred_up_axis, gt_up_axis)
+            converted = np.asarray(pred_points) @ basis.T
+            fitted = similarity_transform_umeyama(converted, gt_points, yaw_only=True, up_axis=up_axis)
+            basis4 = np.eye(4, dtype=np.float64)
+            basis4[:3, :3] = basis
+            return fitted @ basis4
         return similarity_transform_umeyama(pred_points, gt_points)
     if method == "first_frame_similarity":
-        return first_frame_similarity_transform(pred_points, gt_points)
+        return first_frame_similarity_transform(pred_points, gt_points, initial_transform)
     raise ValueError(f"Unsupported alignment method: {method}")
 
 
@@ -839,6 +1231,7 @@ def mesh_metrics(
     iou_num_grids: int,
     iou_scale: float,
     pred_transform: np.ndarray | None = None,
+    include_bbox_metrics: bool = True,
     **voxel_options: Any,
 ) -> dict[str, Any]:
     pred_geom = load_mesh_or_scene(pred_path)
@@ -848,17 +1241,19 @@ def mesh_metrics(
         pred_mesh.apply_transform(pred_transform)
     gt_mesh = scene_to_single_mesh(gt_geom)
     cd, f_score = compute_cd_and_f_score(pred_mesh, gt_mesh, num_samples=num_samples, threshold=threshold, metric=metric)
-    pred_bounds = bounds_from_mesh_or_scene(pred_mesh)
-    gt_bounds = bounds_from_mesh_or_scene(gt_geom)
-    return {
+    metrics = {
         "chamfer_distance": float(cd),
         "f_score": float(f_score),
         "voxel_iou": voxel_iou_or_nan(pred_mesh, gt_mesh, iou_num_grids, iou_scale, **voxel_options),
-        "bbox_iou_3d": bbox_iou_3d(pred_bounds, gt_bounds),
-        "bbox_overlap_volume": bbox_overlap_volume(pred_bounds, gt_bounds),
         "pred_path": str(pred_path),
         "gt_path": str(gt_path),
     }
+    if include_bbox_metrics:
+        pred_bounds = bounds_from_mesh_or_scene(pred_mesh)
+        gt_bounds = bounds_from_mesh_or_scene(gt_geom)
+        metrics["bbox_iou_3d"] = bbox_iou_3d(pred_bounds, gt_bounds)
+        metrics["bbox_overlap_volume"] = bbox_overlap_volume(pred_bounds, gt_bounds)
+    return metrics
 
 
 def mesh_metrics_for_gt_mesh(
@@ -871,6 +1266,7 @@ def mesh_metrics_for_gt_mesh(
     iou_num_grids: int,
     iou_scale: float,
     pred_transform: np.ndarray | None = None,
+    include_bbox_metrics: bool = True,
     **voxel_options: Any,
 ) -> dict[str, Any]:
     pred_geom = load_mesh_or_scene(pred_path)
@@ -878,17 +1274,19 @@ def mesh_metrics_for_gt_mesh(
     if pred_transform is not None:
         pred_mesh.apply_transform(pred_transform)
     cd, f_score = compute_cd_and_f_score(pred_mesh, gt_mesh, num_samples=num_samples, threshold=threshold, metric=metric)
-    pred_bounds = bounds_from_mesh_or_scene(pred_mesh)
-    gt_bounds = bounds_from_mesh_or_scene(gt_mesh)
-    return {
+    metrics = {
         "chamfer_distance": float(cd),
         "f_score": float(f_score),
         "voxel_iou": voxel_iou_or_nan(pred_mesh, gt_mesh, iou_num_grids, iou_scale, **voxel_options),
-        "bbox_iou_3d": bbox_iou_3d(pred_bounds, gt_bounds),
-        "bbox_overlap_volume": bbox_overlap_volume(pred_bounds, gt_bounds),
         "pred_path": str(pred_path),
         "gt_path": gt_label,
     }
+    if include_bbox_metrics:
+        pred_bounds = bounds_from_mesh_or_scene(pred_mesh)
+        gt_bounds = bounds_from_mesh_or_scene(gt_mesh)
+        metrics["bbox_iou_3d"] = bbox_iou_3d(pred_bounds, gt_bounds)
+        metrics["bbox_overlap_volume"] = bbox_overlap_volume(pred_bounds, gt_bounds)
+    return metrics
 
 
 METRIC_KEYS = ("chamfer_distance", "f_score", "voxel_iou", "bbox_iou_3d", "bbox_overlap_volume")
@@ -944,14 +1342,50 @@ def add_prefixed_means(summary: dict[str, Any], prefix: str, rows: list[dict[str
 
 
 def main() -> None:
+    global METRIC_KEYS
     args = parse_args()
+    if args.core_metrics_only:
+        METRIC_KEYS = ("chamfer_distance", "f_score", "voxel_iou")
+    if args.alignment_icp_rotation == "yaw" and args.alignment != "first_frame_similarity":
+        raise SystemExit("--alignment-icp-rotation yaw requires --alignment first_frame_similarity")
+    if args.alignment_icp_max_correspondence_distance <= 0.0:
+        raise SystemExit("--alignment-icp-max-correspondence-distance must be positive")
+    if args.alignment_icp_max_iterations <= 0:
+        raise SystemExit("--alignment-icp-max-iterations must be positive")
+    if args.alignment_icp_tolerance <= 0.0:
+        raise SystemExit("--alignment-icp-tolerance must be positive")
+    if args.alignment_icp_robust_loss_scale <= 0.0:
+        raise SystemExit("--alignment-icp-robust-loss-scale must be positive")
+    if args.alignment_icp_scale_min_ratio <= 0.0 or args.alignment_icp_scale_max_ratio <= args.alignment_icp_scale_min_ratio:
+        raise SystemExit("ICP scale ratios must satisfy 0 < min < max")
+    initial_transform = None
+    if args.alignment_initial_transform_json is not None:
+        if args.alignment != "first_frame_similarity":
+            raise SystemExit("--alignment-initial-transform-json requires --alignment first_frame_similarity")
+        initial_data = json.loads(args.alignment_initial_transform_json.expanduser().read_text())
+        initial_summary = initial_data.get("summary", initial_data)
+        initial_transform = np.asarray(initial_summary.get("pred_to_gt_transform"), dtype=np.float64)
+        if initial_transform.shape != (4, 4) or not np.isfinite(initial_transform).all():
+            raise SystemExit("Initial alignment JSON must contain a finite 4x4 pred_to_gt_transform")
+        if abs(float(np.linalg.det(initial_transform[:3, :3]))) <= 1e-12:
+            raise SystemExit("Initial pred_to_gt_transform must have a nonsingular linear component")
+    if args.alignment_samples_per_frame <= 0:
+        raise SystemExit("--alignment-samples-per-frame must be positive")
+    if args.alignment_anchor_count <= 0:
+        raise SystemExit("--alignment-anchor-count must be positive")
+    if not 0.0 <= args.alignment_trim_fraction < 1.0:
+        raise SystemExit("--alignment-trim-fraction must be in [0, 1)")
+    if args.alignment_max_iterations <= 0:
+        raise SystemExit("--alignment-max-iterations must be positive")
     pred_dir = args.pred_dir.expanduser().resolve()
     gt_dir = args.gt_dir.expanduser().resolve()
     output_dir = (args.output_dir or (pred_dir / "eval_reconstruction")).expanduser().resolve()
 
     scene_rows = []
-    pred_scenes = frame_paths(pred_dir, args.pred_scene_glob)
+    pred_scenes = frame_paths(pred_dir, args.pred_scene_glob, include_object_tracks="object_" in args.pred_scene_glob)
     gt_scenes = frame_paths(gt_dir, args.gt_scene_glob)
+    if args.gt_frame_offset:
+        gt_scenes = {frame - args.gt_frame_offset: path for frame, path in gt_scenes.items()}
     gt_primitive_scenes, gt_primitive_tracks = metadata_primitive_specs(gt_dir)
     if gt_primitive_scenes:
         gt_scenes = {}
@@ -964,12 +1398,56 @@ def main() -> None:
     gt_object_tracks: dict[str, dict[int, Any]] = gt_primitive_tracks or gt_file_tracks or metadata_gt_tracks(gt_dir)
     gt_position_tracks = metadata_gt_position_tracks(gt_dir)
     alignment_source = "none"
+    alignment_anchor_frames: list[int] = []
+    alignment_diagnostics: dict[str, Any] = {}
 
     object_assignment = {object_id: object_id for object_id in sorted(set(pred_tracks).intersection(gt_object_tracks))}
     if not object_assignment and gt_position_tracks:
         object_assignment = {object_id: object_id for object_id in sorted(set(pred_tracks).intersection(gt_position_tracks))}
 
-    if args.alignment == "first_frame_similarity":
+    def fit_multi_anchor(assignment: dict[str, str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        nonlocal alignment_anchor_frames, alignment_diagnostics, alignment_source
+        frame_pairs, alignment_anchor_frames = collect_multi_anchor_point_clouds(
+            pred_scenes,
+            gt_scenes,
+            gt_metadata_scenes,
+            pred_tracks,
+            gt_object_tracks,
+            assignment,
+            args.alignment_samples_per_frame,
+            args.alignment_anchor_count,
+            args.alignment_anchor_policy,
+        )
+        if frame_pairs:
+            pred_points = np.concatenate([pred for _, pred, _ in frame_pairs], axis=0)
+            gt_points = np.concatenate([gt for _, _, gt in frame_pairs], axis=0)
+        else:
+            pred_points = np.empty((0, 3), dtype=np.float64)
+            gt_points = np.empty((0, 3), dtype=np.float64)
+        transform, alignment_diagnostics = multi_anchor_similarity_transform(
+            frame_pairs,
+            args.alignment_trim_fraction,
+            args.alignment_max_iterations,
+            args.alignment_rotation_starts,
+        )
+        alignment_source = "multi_anchor_point_cloud"
+        return pred_points, gt_points, transform
+
+    if args.fixed_fit_transforms_json is not None:
+        fit_data = json.loads(args.fixed_fit_transforms_json.expanduser().read_text(encoding="utf-8"))
+        prediction_fit = np.asarray(fit_data.get("prediction_transform"), dtype=np.float64)
+        gt_fit = np.asarray(fit_data.get("ground_truth_transform"), dtype=np.float64)
+        if prediction_fit.shape != (4, 4) or gt_fit.shape != (4, 4):
+            raise SystemExit("Fixed-fit sidecar must contain 4x4 prediction_transform and ground_truth_transform")
+        if not np.isfinite(prediction_fit).all() or not np.isfinite(gt_fit).all():
+            raise SystemExit("Fixed-fit transforms must contain only finite values")
+        if abs(float(np.linalg.det(gt_fit[:3, :3]))) <= 1e-12:
+            raise SystemExit("Fixed-fit ground_truth_transform must have a nonsingular linear component")
+        pred_to_gt_transform = np.linalg.inv(gt_fit) @ prediction_fit
+        alignment_source = "saved_first_frame_fit_sidecar"
+        alignment_pred_points = np.empty((0, 3), dtype=np.float64)
+        alignment_gt_points = np.empty((0, 3), dtype=np.float64)
+    elif args.alignment == "first_frame_similarity":
         alignment_pred_points, alignment_gt_points = collect_first_frame_point_clouds(
             pred_scenes,
             gt_scenes,
@@ -979,7 +1457,25 @@ def main() -> None:
             object_assignment,
             args.alignment_samples_per_frame,
         )
-        pred_to_gt_transform = alignment_transform(args.alignment, alignment_pred_points, alignment_gt_points)
+        if args.alignment_icp_rotation == "yaw":
+            pred_to_gt_transform, alignment_diagnostics = first_frame_yaw_icp_transform(
+                alignment_pred_points,
+                alignment_gt_points,
+                initial_transform,
+                args.alignment_up_axis,
+                args.alignment_icp_max_correspondence_distance,
+                args.alignment_icp_max_iterations,
+                args.alignment_icp_tolerance,
+                args.alignment_icp_robust_loss_scale,
+                args.alignment_icp_scale_min_ratio,
+                args.alignment_icp_scale_max_ratio,
+            )
+            alignment_source = "first_frame_yaw_constrained_icp"
+        else:
+            pred_to_gt_transform = alignment_transform(args.alignment, alignment_pred_points, alignment_gt_points, args.alignment_up_axis, args.pred_up_axis, args.gt_up_axis, initial_transform)
+            alignment_source = "first_frame_similarity_icp"
+    elif args.alignment == "multi_anchor_similarity":
+        alignment_pred_points, alignment_gt_points, pred_to_gt_transform = fit_multi_anchor(object_assignment)
     else:
         alignment_pred_points, alignment_gt_points = collect_object_center_pairs_from_positions(
             pred_tracks, gt_position_tracks, center_method=args.com_method
@@ -995,9 +1491,9 @@ def main() -> None:
                 pred_scenes, gt_scenes, gt_metadata_scenes, center_method=args.com_method
             )
             alignment_source = "scene_centers" if len(alignment_pred_points) else alignment_source
-        pred_to_gt_transform = alignment_transform(args.alignment, alignment_pred_points, alignment_gt_points)
+        pred_to_gt_transform = alignment_transform(args.alignment, alignment_pred_points, alignment_gt_points, args.alignment_up_axis, args.pred_up_axis, args.gt_up_axis, initial_transform)
 
-    if args.object_assignment == "best" and (gt_object_tracks or gt_position_tracks):
+    if args.fixed_fit_transforms_json is None and args.object_assignment == "best" and (gt_object_tracks or gt_position_tracks):
         if gt_position_tracks:
             object_assignment = best_object_assignment_from_positions(
                 pred_tracks, gt_position_tracks, pred_to_gt_transform, center_method=args.com_method
@@ -1016,7 +1512,9 @@ def main() -> None:
                 object_assignment,
                 args.alignment_samples_per_frame,
             )
-            pred_to_gt_transform = alignment_transform(args.alignment, alignment_pred_points, alignment_gt_points)
+            pred_to_gt_transform = alignment_transform(args.alignment, alignment_pred_points, alignment_gt_points, args.alignment_up_axis, args.pred_up_axis, args.gt_up_axis, initial_transform)
+        elif args.alignment == "multi_anchor_similarity":
+            alignment_pred_points, alignment_gt_points, pred_to_gt_transform = fit_multi_anchor(object_assignment)
         elif args.alignment != "none":
             if gt_position_tracks:
                 alignment_pred_points, alignment_gt_points = collect_object_center_pairs_from_positions(
@@ -1028,9 +1526,62 @@ def main() -> None:
                     pred_tracks, gt_object_tracks, object_assignment, center_method=args.com_method
                 )
                 alignment_source = "object_center_tracks" if len(alignment_pred_points) else alignment_source
-            pred_to_gt_transform = alignment_transform(args.alignment, alignment_pred_points, alignment_gt_points)
+            pred_to_gt_transform = alignment_transform(args.alignment, alignment_pred_points, alignment_gt_points, args.alignment_up_axis, args.pred_up_axis, args.gt_up_axis, initial_transform)
 
-    aligned_transform = None if args.alignment == "none" else pred_to_gt_transform
+    aligned_transform = (
+        pred_to_gt_transform
+        if args.fixed_fit_transforms_json is not None or args.alignment != "none"
+        else None
+    )
+    if args.alignment_only:
+        if aligned_transform is None:
+            raise SystemExit("--alignment-only requires --alignment other than 'none'")
+        linear = np.asarray(aligned_transform[:3, :3], dtype=np.float64)
+        scale = float(np.mean(np.linalg.norm(linear, axis=0)))
+        rotation = linear / scale if scale > 0 else np.eye(3, dtype=np.float64)
+        summary = {
+            "pred_dir": str(pred_dir),
+            "gt_dir": str(gt_dir),
+            "alignment": args.alignment,
+            "alignment_up_axis": args.alignment_up_axis if args.alignment == "yaw_similarity" else None,
+            "pred_up_axis": args.pred_up_axis if args.alignment == "yaw_similarity" else None,
+            "gt_up_axis": args.gt_up_axis if args.alignment == "yaw_similarity" else None,
+            "object_assignment": args.object_assignment,
+            "com_method": args.com_method,
+            "alignment_source": alignment_source,
+            "alignment_num_points": int(len(alignment_pred_points)),
+            "pred_to_gt_transform": np.asarray(aligned_transform, dtype=np.float64).tolist(),
+            "reconstruction_alignment": args.alignment,
+            "reconstruction_alignment_scope": alignment_source,
+            "reconstruction_alignment_num_points": int(len(alignment_pred_points)),
+            "reconstruction_alignment_center_method": args.com_method,
+            "reconstruction_alignment_scale": scale,
+            "reconstruction_alignment_rotation": rotation.tolist(),
+            "reconstruction_alignment_translation_x": float(aligned_transform[0, 3]),
+            "reconstruction_alignment_translation_y": float(aligned_transform[1, 3]),
+            "reconstruction_alignment_translation_z": float(aligned_transform[2, 3]),
+            "reconstruction_alignment_iterations": alignment_diagnostics.get("iterations", 0),
+            "reconstruction_alignment_num_correspondences": alignment_diagnostics.get("num_correspondences", 0),
+            "reconstruction_alignment_cost": alignment_diagnostics.get("final_rmse", float("nan")),
+            "reconstruction_alignment_converged": alignment_diagnostics.get("converged"),
+            "reconstruction_alignment_max_correspondence_distance": alignment_diagnostics.get("max_correspondence_distance"),
+            "reconstruction_alignment_rotation_constraint": alignment_diagnostics.get("rotation_constraint", "full"),
+            "reconstruction_alignment_scale_constraint": alignment_diagnostics.get("scale_constraint", "uniform"),
+            "reconstruction_alignment_robust_loss": alignment_diagnostics.get("robust_loss"),
+            "reconstruction_alignment_robust_loss_scale": alignment_diagnostics.get("robust_loss_scale"),
+            "reconstruction_alignment_correspondence_mode": alignment_diagnostics.get("correspondence_mode"),
+            "reconstruction_alignment_scale_bounds_relative_to_initial": alignment_diagnostics.get("scale_bounds_relative_to_initial"),
+            "reconstruction_alignment_source_to_target_correspondences": alignment_diagnostics.get("source_to_target_correspondences"),
+            "reconstruction_alignment_target_to_source_correspondences": alignment_diagnostics.get("target_to_source_correspondences"),
+            "reconstruction_alignment_initial_transform_json": (
+                str(args.alignment_initial_transform_json.expanduser().resolve())
+                if args.alignment_initial_transform_json is not None else None
+            ),
+        }
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "metrics.json").write_text(json.dumps({"summary": summary}, indent=2))
+        print(f"Saved alignment-only transform to {output_dir / 'metrics.json'}", flush=True)
+        return
     skip_raw_metrics = bool(args.skip_raw_metrics and aligned_transform is not None)
     if args.skip_raw_metrics and aligned_transform is None:
         print("[warn] --skip-raw-metrics ignored because --alignment=none", flush=True)
@@ -1056,6 +1607,7 @@ def main() -> None:
             args.metric,
             args.iou_num_grids,
             args.iou_scale,
+            include_bbox_metrics=not args.core_metrics_only,
             **voxel_options,
         )
         aligned_metrics = None if aligned_transform is None else mesh_metrics(
@@ -1067,10 +1619,11 @@ def main() -> None:
             args.iou_num_grids,
             args.iou_scale,
             pred_transform=aligned_transform,
+            include_bbox_metrics=not args.core_metrics_only,
             **voxel_options,
         )
         row = combined_metric_row(raw_metrics, aligned_metrics)
-        row.update({"level": "scene", "frame": frame})
+        row.update({"level": "scene", "frame": frame, "alignment_anchor": frame in alignment_anchor_frames})
         scene_rows.append(row)
 
     for frame in scene_metadata_frames:
@@ -1088,6 +1641,7 @@ def main() -> None:
             args.metric,
             args.iou_num_grids,
             args.iou_scale,
+            include_bbox_metrics=not args.core_metrics_only,
             **voxel_options,
         )
         aligned_metrics = None if aligned_transform is None else mesh_metrics_for_gt_mesh(
@@ -1100,10 +1654,11 @@ def main() -> None:
             args.iou_num_grids,
             args.iou_scale,
             pred_transform=aligned_transform,
+            include_bbox_metrics=not args.core_metrics_only,
             **voxel_options,
         )
         row = combined_metric_row(raw_metrics, aligned_metrics)
-        row.update({"level": "scene", "frame": frame})
+        row.update({"level": "scene", "frame": frame, "alignment_anchor": frame in alignment_anchor_frames})
         scene_rows.append(row)
 
     object_rows = []
@@ -1134,6 +1689,7 @@ def main() -> None:
                 args.metric,
                 args.iou_num_grids,
                 args.iou_scale,
+                include_bbox_metrics=not args.core_metrics_only,
                 **voxel_options,
             )
             aligned_metrics = None if aligned_transform is None else mesh_metrics_for_gt_mesh(
@@ -1146,6 +1702,7 @@ def main() -> None:
                 args.iou_num_grids,
                 args.iou_scale,
                 pred_transform=aligned_transform,
+                include_bbox_metrics=not args.core_metrics_only,
                 **voxel_options,
             )
             row = combined_metric_row(raw_metrics, aligned_metrics)
@@ -1154,6 +1711,7 @@ def main() -> None:
                 "object_id": pred_object_id,
                 "gt_object_id": gt_object_id,
                 "frame": frame,
+                "alignment_anchor": frame in alignment_anchor_frames,
             })
             object_rows.append(row)
 
@@ -1178,32 +1736,51 @@ def main() -> None:
         "max_voxel_vertices": args.max_voxel_vertices,
         "max_voxel_faces": args.max_voxel_faces,
         "max_voxel_cells": args.max_voxel_cells,
-        "alignment": args.alignment,
+        "alignment": "saved_first_frame_fit" if args.fixed_fit_transforms_json is not None else args.alignment,
+        "alignment_up_axis": args.alignment_up_axis if args.alignment == "yaw_similarity" else None,
+        "pred_up_axis": args.pred_up_axis if args.alignment == "yaw_similarity" else None,
+        "gt_up_axis": args.gt_up_axis if args.alignment == "yaw_similarity" else None,
         "object_assignment": args.object_assignment,
         "com_method": args.com_method,
         "alignment_num_points": int(len(alignment_pred_points)),
         "pred_to_gt_transform": pred_to_gt_transform.tolist(),
-        "reconstruction_alignment": args.alignment,
+        "reconstruction_alignment": "saved_first_frame_fit" if args.fixed_fit_transforms_json is not None else args.alignment,
         "reconstruction_alignment_scope": (
+            "saved_first_frame_fit_sidecar" if args.fixed_fit_transforms_json is not None else
             "first_frame_point_cloud" if args.alignment == "first_frame_similarity"
+            else "multi_anchor_point_cloud" if args.alignment == "multi_anchor_similarity"
             else alignment_source if args.alignment != "none"
             else "none"
         ),
         "reconstruction_alignment_num_points": int(len(alignment_pred_points)),
         "reconstruction_alignment_center_method": args.com_method,
-        "reconstruction_alignment_scale": float(np.cbrt(abs(np.linalg.det(pred_to_gt_transform[:3, :3])))) if args.alignment != "none" else 1.0,
+        "reconstruction_alignment_scale": float(np.cbrt(abs(np.linalg.det(pred_to_gt_transform[:3, :3])))) if aligned_transform is not None else 1.0,
         "reconstruction_alignment_rotation": (
             (pred_to_gt_transform[:3, :3] / float(np.cbrt(abs(np.linalg.det(pred_to_gt_transform[:3, :3]))))).tolist()
-            if args.alignment != "none" and abs(float(np.linalg.det(pred_to_gt_transform[:3, :3]))) > 0.0
+            if aligned_transform is not None and abs(float(np.linalg.det(pred_to_gt_transform[:3, :3]))) > 0.0
             else np.eye(3, dtype=np.float64).tolist()
         ),
         "reconstruction_alignment_translation_x": float(pred_to_gt_transform[0, 3]),
         "reconstruction_alignment_translation_y": float(pred_to_gt_transform[1, 3]),
         "reconstruction_alignment_translation_z": float(pred_to_gt_transform[2, 3]),
+        "reconstruction_alignment_anchor_frames": alignment_anchor_frames,
+        "reconstruction_alignment_anchor_count": len(alignment_anchor_frames),
+        "reconstruction_alignment_anchor_policy": args.alignment_anchor_policy,
+        "fixed_fit_transforms_json": str(args.fixed_fit_transforms_json.expanduser().resolve()) if args.fixed_fit_transforms_json else None,
+        "gt_frame_offset": args.gt_frame_offset,
+        "reconstruction_alignment_trim_fraction": args.alignment_trim_fraction,
+        "reconstruction_alignment_rotation_starts": args.alignment_rotation_starts,
+        "reconstruction_alignment_cost": alignment_diagnostics.get("cost", float("nan")),
+        "reconstruction_alignment_iterations": alignment_diagnostics.get("iterations", 0),
+        "reconstruction_alignment_num_correspondences": alignment_diagnostics.get("num_correspondences", 0),
+        "reconstruction_alignment_num_starts": alignment_diagnostics.get("num_starts", 0),
         "object_assignment_map": object_assignment,
     }
     add_prefixed_means(summary, "scene", scene_rows)
     add_prefixed_means(summary, "object", object_rows)
+    if args.alignment == "multi_anchor_similarity":
+        add_prefixed_means(summary, "scene_heldout", [row for row in scene_rows if not row["alignment_anchor"]])
+        add_prefixed_means(summary, "object_heldout", [row for row in object_rows if not row["alignment_anchor"]])
 
     output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / "metrics.json").open("w") as f:

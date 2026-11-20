@@ -1,4 +1,5 @@
 from src.utils.typing_utils import *
+from typing import Callable
 
 import atexit
 import ctypes.util
@@ -688,6 +689,9 @@ def render_sequence_fixed_camera(
     return_type: Literal['pil', 'ndarray'] = 'pil',
     camera_metadata: Optional[Dict[str, Any]] = None,
     pred_to_gt_transform: Optional[np.ndarray] = None,
+    camera_center_override: Optional[np.ndarray] = None,
+    camera_distance_override: Optional[float] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> List[Union[Image.Image, np.ndarray]]:
     """Render a list of meshes from a single, fixed camera across frames.
     - Computes a global center/radius across all meshes
@@ -711,7 +715,16 @@ def render_sequence_fixed_camera(
         )
 
     center, rad = compute_global_center_and_radius(meshes)
-    cam_radius = float(distance) if (distance is not None and distance > 0) else float(fit_scale * rad)
+    if camera_center_override is not None:
+        center = np.asarray(camera_center_override, dtype=np.float64)
+        if center.shape != (3,) or not np.isfinite(center).all():
+            raise ValueError("camera_center_override must be a finite XYZ vector")
+    if camera_distance_override is not None:
+        if not np.isfinite(camera_distance_override) or camera_distance_override <= 0:
+            raise ValueError("camera_distance_override must be finite and positive")
+        cam_radius = float(camera_distance_override)
+    else:
+        cam_radius = float(distance) if (distance is not None and distance > 0) else float(fit_scale * rad)
     cam_radius = max(cam_radius, 1e-4)
 
     # Build renderer, camera, and optional light once
@@ -728,7 +741,7 @@ def render_sequence_fixed_camera(
     light = pyrender.DirectionalLight(color=np.ones(3), intensity=light_intensity) if light_intensity is not None else None
 
     out_frames: List[Union[Image.Image, np.ndarray]] = []
-    for m in meshes:
+    for frame_index, m in enumerate(meshes, start=1):
         # Translate mesh so that global center appears at origin (fixed camera sees consistent world)
         if isinstance(m, trimesh.Scene):
             scene_trimesh = m.copy()
@@ -744,6 +757,8 @@ def render_sequence_fixed_camera(
 
         img, _ = render(scene, renderer, camera, cam_pose, light, normalize_depth=False, flags=flags, return_type=return_type)
         out_frames.append(img)
+        if progress_callback is not None:
+            progress_callback(frame_index, len(meshes))
 
     return out_frames
 

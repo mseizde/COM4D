@@ -1,0 +1,8 @@
+# Five-asset full-quality articulation pilot. Order intentionally maps to the
+# first five --trajectory-type mixed policies: single, coordinated, sequential,
+# partial, and reversal.
+rec_barrier_gate_bb6f9776625344e78454c9c5e0aafc19.tar.gz
+rec_air_pump_with_t_handle_4b869ff655544218bc099e28a209c750.tar.gz
+rec_prismaticrevoluterevolute_chain_80beb6187ba545f8b34efdae11a90082.tar.gz
+rec_yawpitch_module_100cfe3a02ba4ff59d899844478b3640.tar.gz
+rec_bell_tower_with_swinging_bell_2995b9878ed34cbf886e9363bf14fa5d.tar.gz

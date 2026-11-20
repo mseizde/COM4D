@@ -150,14 +150,53 @@ def trajectory_acceleration_stats(centers: np.ndarray, fps: float) -> Dict[str, 
     }
 
 
-def best_yaw_angle(correlation: np.ndarray) -> float:
-    """Return the yaw angle that maximizes trace(Rz(theta) * correlation)."""
+def best_yaw_angle(correlation: np.ndarray, up_axis: str = "z") -> float:
+    """Return the angle maximizing trace(R_up(theta) @ correlation).
+
+    With no horizontal correlation, yaw is unobservable; choose zero.
+    """
     correlation = np.asarray(correlation, dtype=np.float64)
     if correlation.shape != (3, 3):
         raise ValueError("correlation must have shape (3, 3).")
-    a = correlation[0, 1] - correlation[1, 0]
-    b = correlation[0, 0] + correlation[1, 1]
-    return float(np.pi / 2.0 - np.arctan2(b, a))
+    up = axis_index(up_axis)
+    i, j = (up + 1) % 3, (up + 2) % 3
+    a = correlation[i, j] - correlation[j, i]
+    b = correlation[i, i] + correlation[j, j]
+    return float(np.arctan2(a, b)) if a != 0.0 or b != 0.0 else 0.0
+
+
+def rotation_matrix_axis(theta: float, up_axis: str) -> np.ndarray:
+    """Right-handed rotation about a positive coordinate axis."""
+    up = axis_index(up_axis)
+    i, j = (up + 1) % 3, (up + 2) % 3
+    rotation = np.eye(3, dtype=np.float64)
+    rotation[i, i] = rotation[j, j] = np.cos(theta)
+    rotation[i, j] = -np.sin(theta)
+    rotation[j, i] = np.sin(theta)
+    return rotation
+
+
+def up_axis_conversion(src_up_axis: str, dst_up_axis: str) -> np.ndarray:
+    """Return a proper rotation mapping a source up axis onto a target up axis."""
+    src = np.zeros(3, dtype=np.float64)
+    dst = np.zeros(3, dtype=np.float64)
+    src[axis_index(src_up_axis)] = 1.0
+    dst[axis_index(dst_up_axis)] = 1.0
+    cross = np.cross(src, dst)
+    sine = float(np.linalg.norm(cross))
+    cosine = float(np.dot(src, dst))
+    if sine < 1e-12:
+        if cosine > 0.0:
+            return np.eye(3, dtype=np.float64)
+        # A 180-degree turn around any perpendicular axis is valid; choose
+        # the first coordinate axis perpendicular to src deterministically.
+        helper = np.eye(3, dtype=np.float64)[(axis_index(src_up_axis) + 1) % 3]
+        axis = np.cross(src, helper)
+        axis /= np.linalg.norm(axis)
+        return 2.0 * np.outer(axis, axis) - np.eye(3, dtype=np.float64)
+    axis = cross / sine
+    skew = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+    return np.eye(3) + skew * sine + (skew @ skew) * (1.0 - cosine)
 
 
 def rotation_matrix_z(theta: float) -> np.ndarray:
@@ -178,11 +217,18 @@ def align_umeyama(
     data: np.ndarray,
     known_scale: bool = False,
     yaw_only: bool = False,
+    up_axis: str = "z",
 ) -> Tuple[float, np.ndarray, np.ndarray]:
     """Return s, R, t minimizing ||model - (s * R @ data + t)||^2.
 
     This is the closed-form Umeyama similarity alignment used by ATE-style
-    trajectory metrics. Pass ``known_scale=True`` for SE(3) alignment.
+    trajectory metrics. Pass ``known_scale=True`` to fix scale to one.
+    ``yaw_only`` constrains rotation about ``up_axis``; both point sets must
+    already use that up-axis convention. Z remains the API default for
+    compatibility; the evaluation CLIs explicitly default to decoder Y-up.
+    A stationary source uses unit scale and zero yaw. A constrained fit with
+    no positive scale optimum raises ValueError instead of reflecting or
+    collapsing the reconstruction.
     """
     model = np.asarray(model, dtype=np.float64)
     data = np.asarray(data, dtype=np.float64)
@@ -209,12 +255,17 @@ def align_umeyama(
 
     if yaw_only:
         rot_correlation = data_centered.T @ model_centered
-        rotation = rotation_matrix_z(best_yaw_angle(rot_correlation))
+        rotation = rotation_matrix_axis(best_yaw_angle(rot_correlation, up_axis), up_axis)
     else:
         rotation = u @ w @ vt
 
     if known_scale or sigma2_data <= 0.0:
         scale = 1.0
+    elif yaw_only:
+        rotated = data_centered @ rotation.T
+        scale = float(np.sum(model_centered * rotated) / np.sum(data_centered**2))
+        if scale <= 0.0:
+            raise ValueError("Yaw alignment has no positive scale optimum; check coordinate conventions and trajectories.")
     else:
         scale = float(np.trace(np.diag(singular_values) @ w) / sigma2_data)
     translation = mu_model - scale * rotation @ mu_data
@@ -226,6 +277,7 @@ def similarity_transform_umeyama(
     dst: np.ndarray,
     known_scale: bool = False,
     yaw_only: bool = False,
+    up_axis: str = "z",
 ) -> np.ndarray:
     """Return a 4x4 transform mapping src points to dst points."""
     src = np.asarray(src, dtype=np.float64)
@@ -234,7 +286,9 @@ def similarity_transform_umeyama(
         raise ValueError("src and dst must both have shape (N, 3).")
     if len(src) == 0:
         return np.eye(4, dtype=np.float64)
-    scale, rotation, translation = align_umeyama(dst, src, known_scale=known_scale, yaw_only=yaw_only)
+    scale, rotation, translation = align_umeyama(
+        dst, src, known_scale=known_scale, yaw_only=yaw_only, up_axis=up_axis
+    )
     transform = np.eye(4, dtype=np.float64)
     transform[:3, :3] = scale * rotation
     transform[:3, 3] = translation

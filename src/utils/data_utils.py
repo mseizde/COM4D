@@ -61,8 +61,14 @@ def get_colored_mesh_composition(
     is_sorted: bool = False,
     RGB: List[Tuple] = RGB,
 ):
+    if meshes is None:
+        meshes = []
     if isinstance(meshes, trimesh.Scene):
         meshes = meshes.dump()
+    meshes = [
+        mesh for mesh in meshes
+        if isinstance(mesh, trimesh.Trimesh) and len(mesh.vertices) > 0 and len(mesh.faces) > 0
+    ]
     if is_sorted:
         volumes = []
         for mesh in meshes:

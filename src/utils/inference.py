@@ -1,4 +1,5 @@
 import os
+import re
 from glob import glob
 from typing import List, Optional
 from pathlib import Path
@@ -100,16 +101,46 @@ def _invert_mask(mask: Image.Image) -> Image.Image:
     inverted = Image.fromarray(255 - np.array(mask))
     return inverted
 
-def _gather_all_masks(folder: Path, num_objects: int) -> Optional[List[Image.Image]]:
-    mask_sets = []
-    for i in range(max(0, int(num_objects))):
-        suffix = f"object_00{i}.png"
-        masks = _gather_masks(folder, suffix=suffix)
-        if masks is None or len(masks) == 0:
-            print(f"Warning: No masks found for object {i+1} with suffix '{suffix}'")
-            continue
-        mask_sets.append(masks)
+def _gather_all_masks(folder: Path, num_objects: int) -> List[List[Image.Image]]:
+    """Load the requested number of objects, ordered by their actual numeric IDs.
 
+    Prepared evaluation data starts at 000; the teaser assets start at 001.
+    An empty directory retains the caller's optional-mask fallback, but a partial
+    set must not silently drop dynamic objects or duplicate static conditioning.
+    """
+    count = max(0, int(num_objects))
+    if count == 0 or folder is None:
+        return []
+    if not folder.is_dir():
+        raise ValueError(f"Mask directory {folder} does not exist")
+    groups = {}
+    for path in sorted(folder.iterdir()):
+        match = re.search(r"object_(\d+)\.png$", path.name)
+        if path.is_file() and match:
+            groups.setdefault(int(match.group(1)), []).append(
+                (path.name[:match.start()], path)
+            )
+    if not groups:
+        return []
+    object_ids = sorted(groups)
+    if len(object_ids) < count:
+        raise ValueError(
+            f"Requested {count} objects from {folder}, but found mask IDs {object_ids}"
+        )
+    selected_ids = object_ids[:count]
+    frame_names = [name for name, _ in groups[selected_ids[0]]]
+    mask_sets = []
+    for object_id in selected_ids:
+        entries = groups[object_id]
+        names = [name for name, _ in entries]
+        if names != frame_names or len(set(names)) != len(names):
+            raise ValueError(f"Mask frames do not match across objects in {folder}: object {object_id}")
+        images = []
+        for _, path in entries:
+            with Image.open(path) as mask:
+                images.append(mask.convert("L"))
+        mask_sets.append(images)
+    print(f"Loaded mask object IDs {selected_ids} from {folder}")
     return mask_sets
 
 def _parse_id_string(value: Optional[str]) -> Optional[List[int]]:

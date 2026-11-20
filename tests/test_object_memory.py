@@ -86,6 +86,16 @@ def test_pose_prediction_head_backpropagates():
     assert head.net[-1].weight.grad is not None
 
 
+def test_pose_prediction_head_matches_half_precision_checkpoint_dtype():
+    from src.models.object_memory import ObjectPosePredictionHead
+
+    head = ObjectPosePredictionHead(8).half()
+    pose = head(torch.randn(3, 5, 8, dtype=torch.float16))
+    assert pose.translation.dtype == torch.float32
+    assert pose.rotation.dtype == torch.float32
+    assert torch.isfinite(pose.rotation).all()
+
+
 def test_memory_state_detached_and_relative_pose():
     translation = torch.tensor([[[[1., 0., 0.]], [[2., 0., 0.]]]])
     rotation = torch.tensor([[[[0., 0., 0., 1.]], [[0., 0., 0., 1.]]]])

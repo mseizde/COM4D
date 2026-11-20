@@ -102,6 +102,18 @@ RECON_SUMMARY_FIELDS = [
     "scene_aligned_per_frame_iou_mean",
     "object_aligned_per_frame_chamfer_distance_mean",
     "object_aligned_per_frame_iou_mean",
+    # Non-anchor metrics from multi_anchor_similarity. These exclude the frames
+    # used to estimate the global transform and remain NaN for other modes.
+    "scene_heldout_aligned_chamfer_distance_mean",
+    "scene_heldout_aligned_f_score_mean",
+    "scene_heldout_aligned_voxel_iou_mean",
+    "object_heldout_aligned_chamfer_distance_mean",
+    "object_heldout_aligned_f_score_mean",
+    "object_heldout_aligned_voxel_iou_mean",
+    "scene_heldout_aligned_per_frame_chamfer_distance_mean",
+    "scene_heldout_aligned_per_frame_iou_mean",
+    "object_heldout_aligned_per_frame_chamfer_distance_mean",
+    "object_heldout_aligned_per_frame_iou_mean",
     # Diagnostic bounding-box metrics are kept in CSV/JSON, but they are not the headline IoU.
     "scene_bbox_iou_3d_mean",
     "object_bbox_iou_3d_mean",
@@ -243,6 +255,11 @@ def parse_args() -> argparse.Namespace:
         help="Override static scene part count forwarded to inference_com4d.py. Defaults to 0 for physics and masks_static count for HUMOTO.",
     )
     ap.add_argument(
+        "--scene-num-parts-from-masks",
+        action="store_true",
+        help="Infer each sample's static scene-part count from its masks_static directory; useful when batching samples with different counts.",
+    )
+    ap.add_argument(
         "--dynamic-num-parts",
         type=int,
         default=None,
@@ -250,6 +267,12 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--dynamic-ar-block-size", type=int, default=4)
     ap.add_argument("--dynamic-max-memory-frames", type=int, default=8)
+    ap.add_argument("--rigid-canonical-inference", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--rigid-canonical-fusion-frames", type=int, default=8)
+    ap.add_argument("--rigid-canonical-tokens-per-frame", type=int, default=256)
+    ap.add_argument("--rigid-canonical-pose-block-size", type=int, default=8)
+    ap.add_argument("--rigid-canonical-visibility-floor", type=float, default=0.05)
+    ap.add_argument("--rigid-canonical-guidance", type=float, default=1.0)
     ap.add_argument(
         "--mesh-dense-depth",
         type=int,
@@ -312,13 +335,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Render animation.gif during inference. Metrics only need exported GLBs, so this is off by default.",
     )
+    ap.add_argument("--animation-fps", type=int, default=8,
+                    help="Playback FPS for --render-animations; match the prepared frame sampling rate.")
     ap.add_argument(
         "--render-diagnostic-gifs",
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "After reconstruction metrics are available, render only animation_fixed_regenerated.gif, "
-            "animation_diagnostic.gif, and animation_gt_overlay.gif for each run."
+            "After reconstruction metrics are available, render GIFs for each run. HUMOTO writes "
+            "a fixed-camera animation.gif; physics writes "
+            "animation_fixed_regenerated.gif plus diagnostic artifacts."
         ),
     )
     ap.add_argument(
@@ -327,6 +353,10 @@ def parse_args() -> argparse.Namespace:
         help="Overwrite existing statistical-evaluation diagnostic GIFs.",
     )
     ap.add_argument("--diagnostic-gif-render-size", type=int, default=512, help="Square render size for statistical-evaluation GIFs.")
+    ap.add_argument(
+        "--diagnostic-gif-timeout", type=float, default=600.0,
+        help="Maximum seconds per diagnostic GIF subprocess; on timeout, retain metrics and continue (default: 600).",
+    )
     ap.add_argument("--diagnostic-gif-fps", type=int, default=0, help="GIF FPS; 0 uses the GT metadata FPS.")
     ap.add_argument("--input-mode", choices=("symlink", "copy"), default="copy")
     ap.add_argument("--skip-prepare-input", action="store_true")
@@ -339,9 +369,31 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument(
         "--recon-alignment",
-        choices=("none", "translation", "similarity", "first_frame_similarity"),
-        default="first_frame_similarity",
-        help="Prediction-to-GT alignment for reconstruction metrics. first_frame_similarity matches the COM4D paper protocol.",
+        choices=("none", "translation", "similarity", "yaw_similarity", "first_frame_similarity", "multi_anchor_similarity"),
+        default="similarity",
+        help=(
+            "Prediction-to-GT alignment for reconstruction metrics. "
+            "similarity fits one global Sim(3) across the sequence. "
+            "first_frame_similarity and multi_anchor_similarity remain available as explicit comparisons."
+        ),
+    )
+    ap.add_argument("--recon-alignment-samples-per-frame", type=int, default=1024)
+    ap.add_argument("--recon-alignment-anchor-count", type=int, default=3)
+    ap.add_argument(
+        "--recon-alignment-anchor-policy",
+        choices=("early", "early_uniform", "uniform"),
+        default="early_uniform",
+    )
+    ap.add_argument("--recon-alignment-trim-fraction", type=float, default=0.2)
+    ap.add_argument("--recon-alignment-max-iterations", type=int, default=30)
+    ap.add_argument(
+        "--recon-alignment-rotation-starts",
+        choices=("identity", "cube24"),
+        default="cube24",
+    )
+    ap.add_argument(
+        "--recon-alignment-up-axis", choices=("x", "y", "z"), default="y",
+        help="Shared prediction/GT up axis for yaw_similarity; does not convert coordinates.",
     )
     ap.add_argument(
         "--recon-object-assignment",
@@ -367,8 +419,9 @@ def parse_args() -> argparse.Namespace:
         "--recon-skip-object-level",
         "--skip-object-level",
         dest="recon_skip_object_level",
-        action="store_true",
-        help="Forward --skip-object-level to reconstruction evaluation.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Skip per-object metrics (default for HUMOTO); use --no-recon-skip-object-level when full object GT is available.",
     )
     ap.add_argument(
         "--recon-skip-voxel-iou",
@@ -424,7 +477,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--gpu-ids", default=None, help="Comma-separated GPU ids assigned round-robin to concurrent jobs.")
     ap.add_argument("--force", action="store_true", help="Run inference/evaluation even if outputs exist.")
     ap.add_argument("--dry-run", action="store_true")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if not math.isfinite(args.diagnostic_gif_timeout) or args.diagnostic_gif_timeout <= 0:
+        ap.error("--diagnostic-gif-timeout must be a finite positive number")
+    return args
 
 
 def run(
@@ -903,6 +959,8 @@ def dynamic_part_count(args: argparse.Namespace, input_dir: Path) -> int:
 def scene_part_count(args: argparse.Namespace, input_dir: Path) -> int:
     if args.scene_num_parts is not None:
         return max(0, int(args.scene_num_parts))
+    if args.scene_num_parts_from_masks:
+        return part_count(input_dir / "masks_static", 0)
     if args.dataset_kind == "humoto":
         return part_count(input_dir / "masks_static", 0, require_foreground=True)
     return 0
@@ -986,6 +1044,16 @@ def run_inference(
         args.dynamic_ar_block_size,
         "--dynamic_max_memory_frames",
         args.dynamic_max_memory_frames,
+        "--rigid_canonical_fusion_frames",
+        args.rigid_canonical_fusion_frames,
+        "--rigid_canonical_tokens_per_frame",
+        args.rigid_canonical_tokens_per_frame,
+        "--rigid_canonical_pose_block_size",
+        args.rigid_canonical_pose_block_size,
+        "--rigid_canonical_visibility_floor",
+        args.rigid_canonical_visibility_floor,
+        "--rigid_canonical_guidance",
+        args.rigid_canonical_guidance,
         "--mesh_dense_depth",
         args.mesh_dense_depth,
         "--mesh_hierarchical_depth",
@@ -1008,6 +1076,8 @@ def run_inference(
         cmd.extend(["--scene_guidance", args.scene_guidance])
     if args.dynamic_guidance is not None:
         cmd.extend(["--dynamic_guidance", args.dynamic_guidance])
+    if args.rigid_canonical_inference:
+        cmd.append("--rigid_canonical_inference")
     if args.unified_inference_schedule:
         cmd.append("--unified_inference_schedule")
     if args.unified_steps is not None:
@@ -1015,7 +1085,7 @@ def run_inference(
     if args.unified_guidance is not None:
         cmd.extend(["--unified_guidance", args.unified_guidance])
     if args.render_animations:
-        cmd.append("--animation")
+        cmd.extend(["--animation", "--animation_fps", args.animation_fps])
     run(
         cmd,
         dry_run=args.dry_run,
@@ -1213,10 +1283,24 @@ def evaluate_run(args: argparse.Namespace, sample: str, model_tag: str, pred_dir
                 recon_dir,
                 "--alignment",
                 args.recon_alignment,
+                "--alignment-up-axis",
+                args.recon_alignment_up_axis,
                 "--object-assignment",
                 args.recon_object_assignment,
                 "--com-method",
                 args.recon_com_method or args.physics_com_method,
+                "--alignment-samples-per-frame",
+                args.recon_alignment_samples_per_frame,
+                "--alignment-anchor-count",
+                args.recon_alignment_anchor_count,
+                "--alignment-anchor-policy",
+                args.recon_alignment_anchor_policy,
+                "--alignment-trim-fraction",
+                args.recon_alignment_trim_fraction,
+                "--alignment-max-iterations",
+                args.recon_alignment_max_iterations,
+                "--alignment-rotation-starts",
+                args.recon_alignment_rotation_starts,
                 "--iou-num-grids",
                 args.recon_iou_num_grids,
                 *(["--skip-object-level"] if args.recon_skip_object_level else []),
@@ -1255,6 +1339,10 @@ def evaluate_run(args: argparse.Namespace, sample: str, model_tag: str, pred_dir
                     physics_dir,
                     "--com-method",
                     args.physics_com_method,
+                    "--trajectory-alignment",
+                    "yaw_similarity" if args.recon_alignment == "yaw_similarity" else "similarity",
+                    "--alignment-up-axis",
+                    args.recon_alignment_up_axis,
                     *( ["--skip-basic-physics-summary"] if args.skip_basic_physics_summary else [] ),
                 ],
                 dry_run=args.dry_run,
@@ -1306,12 +1394,15 @@ def render_statistical_diagnostic_gifs(
     if not args.render_diagnostic_gifs:
         return
     recon_json = metrics_dir / sample / model_tag / "reconstruction" / "metrics.json"
-    metadata = raw_dir / "physics_metadata.json"
+    metadata = next(
+        (path for path in (raw_dir / "physics_metadata.json", raw_dir / "behave_metadata.json") if path.is_file()),
+        None,
+    )
     if not recon_json.is_file():
         print(f"[warn] skipping diagnostic GIFs for {sample}/{model_tag}: missing {recon_json}", flush=True)
         return
-    if not metadata.is_file():
-        print(f"[warn] skipping diagnostic GIFs for {sample}/{model_tag}: missing {metadata}", flush=True)
+    if metadata is None:
+        print(f"[warn] skipping diagnostic GIFs for {sample}/{model_tag}: no supported GT metadata in {raw_dir}", flush=True)
         return
     try:
         recon_payload = read_json(recon_json)
@@ -1321,21 +1412,21 @@ def render_statistical_diagnostic_gifs(
     recon_summary = recon_payload.get("summary", {})
     if isinstance(recon_summary, dict) and recon_summary.get("reconstruction_skipped"):
         reason = recon_summary.get("reconstruction_skip_reason", "reconstruction metrics were skipped")
-        print(f"[warn] skipping diagnostic GIFs for {sample}/{model_tag}: {reason}", flush=True)
-        return
+        if args.dataset_kind != "humoto":
+            print(f"[warn] skipping diagnostic GIFs for {sample}/{model_tag}: {reason}", flush=True)
+            return
+        print(
+            f"[info] rendering HUMOTO fixed-view GIF for {sample}/{model_tag} "
+            f"despite skipped reconstruction metrics: {reason}",
+            flush=True,
+        )
     try:
         metadata_payload = read_json(metadata)
     except Exception as exc:
         print(f"[warn] skipping diagnostic GIFs for {sample}/{model_tag}: could not read {metadata}: {exc}", flush=True)
         return
     camera_payload = metadata_payload.get("camera", metadata_payload)
-    if not isinstance(camera_payload, dict) or "camera_to_world" not in camera_payload:
-        print(
-            f"[warn] skipping diagnostic GIFs for {sample}/{model_tag}: "
-            f"{metadata} has no camera_to_world calibration",
-            flush=True,
-        )
-        return
+    calibrated_camera = isinstance(camera_payload, dict) and "camera_to_world" in camera_payload
     frames_dir = args.frames_dir if args.frames_dir is not None else input_dir / "frames"
     frames_dir = frames_dir.expanduser().resolve()
     provenance_path = pred_dir / "diagnostic_gif_source.json"
@@ -1345,6 +1436,7 @@ def render_statistical_diagnostic_gifs(
         "source_frames_dir": str(frames_dir),
         "metadata": str(metadata.expanduser().resolve()),
         "alignment_metadata": str(recon_json.expanduser().resolve()),
+        "render_mode": "humoto_fixed_camera_animation" if args.dataset_kind == "humoto" else "physics_diagnostic",
     }
     force_gif_overwrite = bool(args.force_diagnostic_gifs or args.force)
     if not force_gif_overwrite:
@@ -1366,33 +1458,49 @@ def render_statistical_diagnostic_gifs(
         RENDER_PREDICTION_GIFS,
         "--export-dir",
         pred_dir,
-        "--camera-metadata",
-        metadata,
-        "--alignment-metadata",
-        recon_json,
-        "--gt-geometry-root",
-        raw_dir,
         "--source-frames-dir",
         frames_dir,
-        "--output-name",
-        "animation_fixed_regenerated.gif",
-        "--diagnostic-output-name",
-        "animation_diagnostic.gif",
-        "--gt-overlay-output-name",
-        "animation_gt_overlay.gif",
-        "--no-default-orbit-artifact",
         "--render-size",
         args.diagnostic_gif_render_size,
     ]
+    if args.dataset_kind == "humoto":
+        # Prepared BEHAVE exports use a camera-frame GT convention that has not
+        # been validated against the renderer's OpenGL convention. Keep the
+        # automatic artifact as an honest fixed-view visualization rather than
+        # implying calibrated image-space alignment.
+        cmd.extend(["--output-name", "animation.gif", "--no-diagnostic-artifacts"])
+    else:
+        if not calibrated_camera:
+            print(
+                f"[warn] skipping diagnostic GIFs for {sample}/{model_tag}: "
+                f"{metadata} has no camera_to_world calibration",
+                flush=True,
+            )
+            return
+        cmd.extend([
+            "--camera-metadata", metadata,
+            "--alignment-metadata", recon_json,
+            "--gt-geometry-root", raw_dir,
+            "--output-name", "animation_fixed_regenerated.gif",
+            "--diagnostic-output-name", "animation_diagnostic.gif",
+            "--gt-overlay-output-name", "animation_gt_overlay.gif",
+            "--no-default-orbit-artifact",
+        ])
     if args.diagnostic_gif_fps and args.diagnostic_gif_fps > 0:
         cmd.extend(["--fps", args.diagnostic_gif_fps])
     if force_gif_overwrite:
         cmd.append("--overwrite")
     try:
-        run(cmd, dry_run=args.dry_run)
+        run(cmd, dry_run=args.dry_run, timeout=args.diagnostic_gif_timeout)
         if not args.dry_run:
             with open(provenance_path, "w") as f:
                 json.dump(expected_provenance, f, indent=2, sort_keys=True)
+    except subprocess.TimeoutExpired:
+        print(
+            f"[warn] diagnostic GIF rendering timed out after {args.diagnostic_gif_timeout:g}s "
+            f"for {sample}/{model_tag}; meshes and metrics were retained. Continuing evaluation.",
+            flush=True,
+        )
     except subprocess.CalledProcessError as exc:
         print(
             f"[warn] diagnostic GIF rendering failed for {sample}/{model_tag}; "
@@ -2048,10 +2156,10 @@ def main() -> None:
 
     if args.dataset_kind == "humoto":
         samples = discover_humoto_samples(args, args.sample)
-        args.recon_skip_object_level = True
-        args.render_diagnostic_gifs = False
     else:
         samples = discover_samples(dataset_root, args.sample_glob, args.sample)
+    if args.recon_skip_object_level is None:
+        args.recon_skip_object_level = args.dataset_kind == "humoto"
     if args.frames_dir is not None:
         args.frames_dir = args.frames_dir.expanduser().resolve()
         if len(samples) != 1:
@@ -2098,6 +2206,7 @@ def main() -> None:
     model_rows: list[dict[str, Any]] = []
     per_frame_rows: list[dict[str, Any]] = []
     run_rows: list[dict[str, Any]] = []
+    failed_jobs: list[dict[str, Any]] = []
 
     if args.only_aggregate:
         for sample in samples:
@@ -2148,19 +2257,41 @@ def main() -> None:
 
         if args.parallel_workers <= 1 or len(jobs) <= 1:
             for sample, model_tag, transformer, gpu_id in jobs:
-                row, per_frame = run_one_job(args, sample, model_tag, transformer, dataset_root, eval_root, gpu_id)
+                try:
+                    row, per_frame = run_one_job(args, sample, model_tag, transformer, dataset_root, eval_root, gpu_id)
+                except Exception as exc:
+                    print(f"[error] inference/evaluation failed for {sample}/{model_tag}; continuing: {exc}", flush=True)
+                    failed_jobs.append({
+                        "sample_name": sample,
+                        "model_tag": model_tag,
+                        "transformer": model_path_for_log(transformer),
+                        "error": repr(exc),
+                    })
+                    continue
                 if row is not None:
                     model_rows.append(row)
                     run_rows.append(row)
                 per_frame_rows.extend(per_frame)
         else:
             with ThreadPoolExecutor(max_workers=args.parallel_workers) as executor:
-                futures = [
-                    executor.submit(run_one_job, args, sample, model_tag, transformer, dataset_root, eval_root, gpu_id)
+                futures = {
+                    executor.submit(run_one_job, args, sample, model_tag, transformer, dataset_root, eval_root, gpu_id):
+                    (sample, model_tag, transformer)
                     for sample, model_tag, transformer, gpu_id in jobs
-                ]
+                }
                 for future in as_completed(futures):
-                    row, per_frame = future.result()
+                    sample, model_tag, transformer = futures[future]
+                    try:
+                        row, per_frame = future.result()
+                    except Exception as exc:
+                        print(f"[error] inference/evaluation failed for {sample}/{model_tag}; continuing: {exc}", flush=True)
+                        failed_jobs.append({
+                            "sample_name": sample,
+                            "model_tag": model_tag,
+                            "transformer": model_path_for_log(transformer),
+                            "error": repr(exc),
+                        })
+                        continue
                     if row is not None:
                         model_rows.append(row)
                         run_rows.append(row)
@@ -2168,6 +2299,10 @@ def main() -> None:
 
     if args.dry_run:
         return
+    if failed_jobs:
+        failures_path = eval_root / "physics_inference_failures.csv"
+        write_csv(failures_path, failed_jobs)
+        print(f"Recorded {len(failed_jobs)} failed job(s) in {failures_path}", flush=True)
     if args.only_inference:
         write_csv(eval_root / "physics_model_runs.csv", run_rows)
         print(f"Wrote run table: {eval_root / 'physics_model_runs.csv'}")

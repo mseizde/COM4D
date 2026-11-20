@@ -123,7 +123,10 @@ def find_candidates_band(
     return core_mesh_coords 
 
 def expand_edge_region_fast(edge_coords, grid_size, dtype):
-    expanded_tensor = torch.zeros(grid_size, grid_size, grid_size, device='cuda', dtype=dtype, requires_grad=False)
+    expanded_tensor = torch.zeros(
+        grid_size, grid_size, grid_size, device=edge_coords.device,
+        dtype=dtype, requires_grad=False,
+    )
     expanded_tensor[edge_coords[:, 0], edge_coords[:, 1], edge_coords[:, 2]] = 1
     if grid_size < 512:
         kernel_size = 5
@@ -227,12 +230,13 @@ def hierarchical_extract_fields(
 
 @torch.no_grad()
 def field_to_mesh(field, bounds, octree_depth, device):
-    if field is None:
+    def empty_mesh():
         vertices = np.zeros((0, 3), dtype=np.float32)
         faces = np.zeros((0, 3), dtype=np.int32)
-        mesh_v_f = (vertices, faces)
-        mesh = trimesh.Trimesh(vertices=mesh_v_f[0], faces=mesh_v_f[1])
-        return mesh
+        return trimesh.Trimesh(vertices=vertices, faces=faces)
+
+    if field is None:
+        return empty_mesh()
     
     if isinstance(bounds, float):
         bounds = [-bounds, -bounds, -bounds, bounds, bounds, bounds]
@@ -242,7 +246,13 @@ def field_to_mesh(field, bounds, octree_depth, device):
     bbox_size = bbox_max - bbox_min
 
     bbox_size = bbox_max - bbox_min
-    vertices, faces, normals, _ = measure.marching_cubes(field.float().cpu().numpy(), 0, method="lewiner")
+    field_np = field.float().cpu().numpy()
+    # A diffusion prediction can legitimately contain no isosurface at level
+    # zero (all positive, all negative, or non-finite). Treat it as an empty
+    # object prediction instead of aborting every other part/frame export.
+    if not np.isfinite(field_np).all() or field_np.min() >= 0.0 or field_np.max() <= 0.0:
+        return empty_mesh()
+    vertices, faces, normals, _ = measure.marching_cubes(field_np, 0, method="lewiner")
     vertices = vertices / (2**octree_depth) * bbox_size.cpu().numpy() + bbox_min.cpu().numpy()
     mesh_v_f = (vertices.astype(np.float32), np.ascontiguousarray(faces))
     mesh = trimesh.Trimesh(vertices=mesh_v_f[0], faces=mesh_v_f[1])

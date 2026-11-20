@@ -168,6 +168,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-transforms", action="store_true")
     parser.add_argument("--skip-canonical-meshes", action="store_true")
     parser.add_argument(
+        "--frame-glb-root",
+        type=Path,
+        help=("Export each dynamic object's posed mesh as frame GLBs under "
+              "<root>/dynamic/<object>/frame_####.glb. This is useful for "
+              "geometry-only evaluation and does not render RGB or masks."),
+    )
+    parser.add_argument(
         "--skip-camera-metadata",
         action="store_true",
         help="Do not add the rendered camera intrinsics/extrinsics to physics_metadata.json.",
@@ -398,6 +405,20 @@ def replace_materials(obj: bpy.types.Object, material: bpy.types.Material) -> No
 
 def mesh_has_materials(obj: bpy.types.Object) -> bool:
     return hasattr(obj.data, "materials") and any(material is not None for material in obj.data.materials)
+
+
+def use_mesh_vertex_colors(obj: bpy.types.Object, name: str, roughness: float) -> None:
+    """Display glTF COLOR_0 imported as a Blender mesh color attribute."""
+    colors = getattr(obj.data, "color_attributes", None)
+    if not colors or len(colors) == 0:
+        raise ValueError(f"{name} requested vertex colors but its mesh has none")
+    layer = colors.active_color or colors[0]
+    material = get_or_create_material(f"{name}_vertex_color", (1.0, 1.0, 1.0, 1.0), roughness)
+    bsdf = material.node_tree.nodes.get("Principled BSDF")
+    attribute = material.node_tree.nodes.new("ShaderNodeVertexColor")
+    attribute.layer_name = layer.name
+    material.node_tree.links.new(attribute.outputs["Color"], bsdf.inputs["Base Color"])
+    replace_materials(obj, material)
 
 
 def should_override_mesh_material(spec: dict, args: argparse.Namespace) -> bool:
@@ -803,7 +824,16 @@ def ensure_render_objects(data: dict, args: argparse.Namespace, create_missing: 
             obj.data.materials.append(object_material(name, args, spec))
         elif object_type in {"mesh", "asset"}:
             obj = ensure_mesh_object(name, spec)
-            if should_override_mesh_material(spec, args) or not mesh_has_materials(obj):
+            axis_correction = spec.get("blender_mesh_axis_correction_degrees")
+            if axis_correction is not None:
+                # Trimesh GLB exports can arrive in Blender with their vertices
+                # rotated into glTF's Y-up basis. Correct mesh-local vertices
+                # before applying the per-frame URDF link pose.
+                obj.data.transform(mathutils.Matrix.Rotation(math.radians(float(axis_correction)), 4, "X"))
+                obj.data.update()
+            if spec.get("use_vertex_colors") and not should_override_mesh_material(spec, args):
+                use_mesh_vertex_colors(obj, name, args.material_roughness)
+            elif should_override_mesh_material(spec, args) or not mesh_has_materials(obj):
                 obj.data.materials.clear()
                 obj.data.materials.append(object_material(name, args, spec))
         else:
@@ -1062,6 +1092,8 @@ def main() -> None:
         output_dirs.append(transform_dir)
     if not args.skip_canonical_meshes:
         output_dirs.append(mesh_dir)
+    if args.frame_glb_root is not None:
+        output_dirs.extend(args.frame_glb_root / "dynamic" / name for name in dynamic_names)
 
     for directory in output_dirs:
         directory.mkdir(parents=True, exist_ok=True)
@@ -1143,6 +1175,15 @@ def main() -> None:
             obj.rotation_quaternion = [quat[3], quat[0], quat[1], quat[2]]
 
         scene.frame_set(idx)
+        if args.frame_glb_root is not None:
+            bpy.context.view_layer.update()
+            for name in dynamic_names:
+                obj = objects.get(name)
+                if obj is not None:
+                    export_selected_glb(
+                        obj,
+                        args.frame_glb_root / "dynamic" / name / f"frame_{idx:04d}.glb",
+                    )
 
         if not args.skip_transforms:
             transform_data = {"frame": idx, "objects": {}}

@@ -110,6 +110,76 @@ def test_pose_head_returns_normalized_quaternions():
     )
 
 
+
+def test_canonical_conditioned_pose_and_velocity_outputs():
+    model = PartFrameCrafterDiTModel(
+        num_attention_heads=4, width=16, in_channels=8, num_layers=1,
+        cross_attention_dim=12, max_num_parts=4, max_num_frames=4,
+        enable_object_pose_prediction=True,
+        enable_canonical_pose_conditioning=True,
+        canonical_pose_attention_dim=8,
+        canonical_pose_attention_heads=2,
+        enable_object_velocity_prediction=True,
+    )
+    output = model(
+        hidden_states=torch.randn(2, 6, 8), timestep=torch.ones(2),
+        encoder_hidden_states=torch.randn(2, 5, 12),
+        canonical_pose_latents=torch.randn(2, 6, 8),
+        attention_kwargs={"num_frames": 2, "num_parts": 1},
+    )
+    assert output.object_pose.translation.shape == (2, 3)
+    assert output.object_kinematics.linear_velocity.shape == (2, 3)
+    assert output.object_kinematics.angular_velocity.shape == (2, 3)
+    assert output.pose_features.shape == (2, 6, 16)
+
+
+def test_direct_visual_pose_conditioning_accepts_image_mask_camera_and_time():
+    model = PartFrameCrafterDiTModel(
+        num_attention_heads=4, width=16, in_channels=8, num_layers=1,
+        cross_attention_dim=12, max_num_parts=4, max_num_frames=4,
+        enable_object_pose_prediction=True,
+        enable_pose_image_conditioning=True,
+        pose_attention_dim=8,
+        pose_attention_heads=2,
+        enable_pose_full_frame_conditioning=True,
+        enable_pose_temporal_image_conditioning=True,
+        enable_pose_mask_conditioning=True,
+        enable_pose_camera_conditioning=True,
+        enable_pose_timestep_conditioning=True,
+        camera_condition_dim=25,
+    )
+    output = model(
+        hidden_states=torch.randn(4, 6, 8), timestep=torch.ones(4),
+        encoder_hidden_states=torch.randn(4, 5, 12),
+        pose_image_tokens=torch.randn(4, 5, 12),
+        pose_full_image_tokens=torch.randn(4, 5, 12),
+        pose_mask_features=torch.randn(4, 6), camera_params=torch.randn(4, 25),
+        attention_kwargs={"num_frames": 2, "num_parts": 2},
+    )
+    assert output.object_pose.translation.shape == (4, 3)
+    assert torch.allclose(output.object_pose.rotation.norm(dim=-1), torch.ones(4), atol=1e-5)
+
+
+def test_direct_visual_pose_conditioning_allows_missing_enabled_modalities():
+    """Mixed 4D/physics batches need not expose every configured cue."""
+    model = PartFrameCrafterDiTModel(
+        num_attention_heads=4, width=16, in_channels=8, num_layers=1,
+        cross_attention_dim=12, max_num_parts=4, max_num_frames=4,
+        enable_object_pose_prediction=True,
+        enable_pose_image_conditioning=True,
+        pose_attention_dim=8,
+        pose_attention_heads=2,
+        enable_pose_mask_conditioning=True,
+        enable_pose_timestep_conditioning=True,
+    )
+    output = model(
+        hidden_states=torch.randn(4, 6, 8), timestep=torch.ones(4),
+        encoder_hidden_states=torch.randn(4, 5, 12),
+        pose_image_tokens=torch.randn(4, 5, 12),
+        attention_kwargs={"num_frames": 2, "num_parts": 2},
+    )
+    assert output.object_pose.translation.shape == (4, 3)
+
 def test_training_forward_and_sliding_window_memory_lifecycle():
     torch.manual_seed(1)
     model = _tiny_model(enable_object_memory=True)

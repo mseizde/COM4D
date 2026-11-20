@@ -30,7 +30,7 @@ from ..utils.inference_utils import field_to_mesh
 
 from ..schedulers import RectifiedFlowScheduler
 from ..models.autoencoders import TripoSGVAEModel
-from ..models.object_memory import ObjectMemoryState
+from ..models.object_memory import ObjectKinematics, ObjectMemoryState, ObjectPose
 from ..models.transformers import PartCrafterDiTModel
 from ..models.transformers import PartFrameCrafterDiTModel
 from ..models.attention_processor import PartFrameCrafterAttnProcessor, TripoSGAttnProcessor2_0
@@ -41,6 +41,10 @@ from ..utils.inference import _apply_mask, _combine_masks
 from ..utils.render_utils import export_renderings, render_sequence_fixed_camera, render_views_around_mesh
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
+
+
+def _has_mesh_geometry(mesh: Any) -> bool:
+    return isinstance(mesh, trimesh.Trimesh) and len(mesh.vertices) > 0 and len(mesh.faces) > 0
 
 
 def resolve_mix_cutoff_steps(
@@ -3106,6 +3110,14 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 static_encoder_uncond = static_scene_uncond
 
                 for block_indices in static_blocks:
+                    # Each static block starts from the same post-matrix latent
+                    # state and follows the same suffix of the full schedule.
+                    # Reusing ``scheduler`` here carries its step counter from
+                    # the previous block, eventually indexing past the final
+                    # sigma when there is more than one static block.
+                    scheduler_block = self._clone_scheduler()
+                    retrieve_timesteps(scheduler_block, num_inference_steps, device)
+                    scheduler_block.set_begin_index(matrix_steps)
                     for t in remaining_timesteps:
                         update_mask = torch.zeros(
                             (static_latents.shape[0], 1, 1),
@@ -3149,7 +3161,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                                 noise_cond - noise_uncond
                             )
 
-                        latents_next = scheduler.step(
+                        latents_next = scheduler_block.step(
                             noise_pred, t, latents_feed, return_dict=False
                         )[0]
 
@@ -3166,9 +3178,8 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 new_dynamic_latents = []
                 for idx in range(num_dynamic):
                     scheduler_single = self._clone_scheduler()
-                    timesteps_single, _ = retrieve_timesteps(
-                        scheduler_single, len(remaining_timesteps), device
-                    )
+                    retrieve_timesteps(scheduler_single, num_inference_steps, device)
+                    scheduler_single.set_begin_index(matrix_steps)
 
                     latents_single = dynamic_latents[idx : idx + 1].clone()
                     encoder_single = dynamic_embeds[idx : idx + 1]
@@ -3176,7 +3187,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                         dynamic_uncond[idx : idx + 1] if do_cfg else None
                     )
 
-                    for t in timesteps_single:
+                    for t in remaining_timesteps:
                         latent_model_input = (
                             torch.cat([latents_single, latents_single], dim=0)
                             if do_cfg
@@ -3436,6 +3447,222 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         repeats = (target + tensor.shape[0] - 1) // tensor.shape[0]
         return tensor.repeat(repeats, 1, 1)[:target]
 
+    def _run_rigid_canonical_stage(
+        self, frames, masks, num_tokens, num_inference_steps, guidance_scale,
+        generator, device, dynamic_num_parts, fusion_frame_count=8,
+        tokens_per_frame=256, pose_block_size=8, visibility_floor=0.05,
+        mesh_dense_depth=8, mesh_hierarchical_depth=9,
+    ):
+        """Decode one canonical mesh per rigid object and predict its frame poses."""
+        if not getattr(self.transformer, "enable_motion_type_embedding", False):
+            raise ValueError("Rigid-canonical inference requires enable_motion_type_embedding=true")
+        if not getattr(self.transformer, "enable_object_pose_prediction", False):
+            raise ValueError("Rigid-canonical inference requires enable_object_pose_prediction=true")
+        if not masks or dynamic_num_parts <= 0:
+            raise ValueError("Rigid-canonical inference requires dynamic object masks")
+        object_count = min(int(dynamic_num_parts), len(masks))
+        frame_count = len(frames)
+        if any(len(item) != frame_count for item in masks[:object_count]):
+            raise ValueError("Every rigid-object mask sequence must match the frame count")
+
+        masked_by_object = [[
+            _apply_mask(frames[frame], object_masks[frame], keep_foreground=True, dilation_radius=0)
+            for frame in range(frame_count)
+        ] for object_masks in masks[:object_count]]
+        dynamic_embeds = torch.cat([
+            self.encode_image(masked_frames, device, 1, use_multi=False)[0].unsqueeze(0)
+            for masked_frames in masked_by_object
+        ], dim=0)  # [O,F,K,D]
+        full_frame_embeds = self.encode_image(frames, device, 1)[0]
+        dtype = dynamic_embeds.dtype
+        channels = self.transformer.config.in_channels
+
+        chosen_count = min(max(1, int(fusion_frame_count)), frame_count)
+        chosen = torch.linspace(0, frame_count - 1, chosen_count, device=device).round().long().unique(sorted=True)
+        chosen_count = int(chosen.numel())
+        chosen_embeds = dynamic_embeds.index_select(1, chosen)
+        if 0 < tokens_per_frame < chosen_embeds.shape[2]:
+            token_ids = torch.linspace(0, chosen_embeds.shape[2] - 1, tokens_per_frame, device=device).round().long()
+            chosen_embeds = chosen_embeds.index_select(2, token_ids)
+
+        # Generic inference inputs lack manifest visibility. Visible mask area,
+        # normalized per object, is the deterministic proxy for training's
+        # visibility weighting while preserving the exact packed-token layout.
+        areas = torch.tensor([[
+            float((np.asarray(mask.convert("L"), dtype=np.uint8) > 127).sum())
+            for mask in object_masks
+        ] for object_masks in masks[:object_count]], device=device, dtype=dtype)
+        visibility = areas / areas.amax(dim=1, keepdim=True).clamp_min(1.0)
+        chosen_embeds = chosen_embeds * visibility.index_select(1, chosen).clamp_min(visibility_floor)[..., None, None]
+        canonical_context = chosen_embeds.reshape(
+            object_count, chosen_count * chosen_embeds.shape[2], chosen_embeds.shape[3]
+        )
+
+        def denoise(initial, context, parts, frame_total, description, spatial_context=None):
+            scheduler = self._clone_scheduler()
+            timesteps, _ = retrieve_timesteps(scheduler, num_inference_steps, device)
+            latents = initial
+            attention = {
+                "num_parts": torch.tensor([parts], device=device, dtype=torch.long),
+                "num_frames": torch.tensor([frame_total], device=device, dtype=torch.long),
+            }
+            motion = torch.ones(latents.shape[0], device=device, dtype=torch.long)
+            disable = self._progress_bar_config.get("disable", False) if hasattr(self, "_progress_bar_config") else False
+            for t in tqdm(timesteps, desc=description, disable=disable):
+                timestep = t.expand(latents.shape[0])
+                conditional = self.transformer(
+                    latents, timestep, encoder_hidden_states=context,
+                    encoder_hidden_states_temporal=context if spatial_context is not None else None,
+                    encoder_hidden_states_spatial=spatial_context,
+                    attention_kwargs=attention, motion_type_ids=motion, return_dict=True,
+                )
+                prediction = conditional.sample
+                if guidance_scale > 1.0:
+                    unconditional = self.transformer(
+                        latents, timestep, encoder_hidden_states=torch.zeros_like(context),
+                        encoder_hidden_states_temporal=torch.zeros_like(context) if spatial_context is not None else None,
+                        encoder_hidden_states_spatial=torch.zeros_like(spatial_context) if spatial_context is not None else None,
+                        attention_kwargs=attention, motion_type_ids=motion, return_dict=True,
+                    )
+                    prediction = unconditional.sample + guidance_scale * (prediction - unconditional.sample)
+                latents = scheduler.step(prediction, t, latents, return_dict=False)[0].to(initial.dtype)
+            return latents
+
+        canonical_initial = self.prepare_latents(
+            object_count, num_tokens, channels, dtype, device, generator, None
+        )
+        canonical_latents = denoise(
+            canonical_initial, canonical_context, object_count, 1, "Rigid canonical denoising"
+        )
+
+        # Pose latents are denoised in training-sized temporal blocks. Their
+        # meshes are not decoded; only the supervised pose head is retained.
+        shared_noise = self.prepare_latents(
+            object_count, num_tokens, channels, dtype, device, generator, None
+        )
+        translations, rotations, scales = [], [], []
+        linear_velocities, angular_velocities = [], []
+        for start in range(0, frame_count, max(1, int(pose_block_size))):
+            stop = min(start + max(1, int(pose_block_size)), frame_count)
+            block_frames = stop - start
+            initial = shared_noise[:, None].repeat(1, block_frames, 1, 1).permute(1, 0, 2, 3)
+            initial = initial.reshape(block_frames * object_count, num_tokens, channels)
+            context = dynamic_embeds[:, start:stop].permute(1, 0, 2, 3).reshape(
+                block_frames * object_count, dynamic_embeds.shape[2], dynamic_embeds.shape[3]
+            )
+            spatial_context = full_frame_embeds[start:stop].unsqueeze(1).repeat(1, object_count, 1, 1).reshape(
+                block_frames * object_count, full_frame_embeds.shape[1], full_frame_embeds.shape[2]
+            )
+            clean = denoise(
+                initial, context, object_count, block_frames,
+                f"Rigid pose denoising {start}:{stop}",
+                spatial_context=spatial_context,
+            )
+            pose = self.transformer(
+                clean, torch.zeros(clean.shape[0], device=device, dtype=torch.long),
+                canonical_pose_latents=(
+                    canonical_latents.unsqueeze(0).expand(block_frames, -1, -1, -1).reshape(
+                        block_frames * object_count, canonical_latents.shape[1], canonical_latents.shape[2]
+                    ) if getattr(self.transformer, "enable_canonical_pose_conditioning", False) else None
+                ),
+                encoder_hidden_states=context,
+                encoder_hidden_states_temporal=context,
+                encoder_hidden_states_spatial=spatial_context,
+                attention_kwargs={
+                    "num_parts": torch.tensor([object_count], device=device, dtype=torch.long),
+                    "num_frames": torch.tensor([block_frames], device=device, dtype=torch.long),
+                },
+                motion_type_ids=torch.ones(clean.shape[0], device=device, dtype=torch.long),
+                return_dict=True,
+            )
+            transformer_result = pose
+            pose = transformer_result.object_pose
+            kinematics = transformer_result.object_kinematics
+            if pose is None:
+                raise RuntimeError("Checkpoint returned no object-pose prediction")
+            translations.append(pose.translation.reshape(block_frames, object_count, 3))
+            rotations.append(pose.rotation.reshape(block_frames, object_count, 4))
+            if pose.scale is not None:
+                scales.append(pose.scale.reshape(block_frames, object_count, 1))
+            if kinematics is not None:
+                linear_velocities.append(kinematics.linear_velocity.reshape(block_frames, object_count, 3))
+                angular_velocities.append(kinematics.angular_velocity.reshape(block_frames, object_count, 3))
+        poses = ObjectPose(
+            torch.cat(translations), torch.cat(rotations), torch.cat(scales) if scales else None
+        ).normalized()
+        raw_poses = poses
+        kinematics = (
+            ObjectKinematics(torch.cat(linear_velocities), torch.cat(angular_velocities))
+            if linear_velocities else None
+        )
+        # Fuse absolute visual anchors with a world-frame SE(3) rollout. Visibility
+        # controls correction strength; this also propagates state across pose blocks.
+        fused_t = [poses.translation[0]]
+        fused_q = [poses.rotation[0]]
+        if kinematics is not None:
+            for frame in range(1, frame_count):
+                dt = 1.0 / max(frame_count - 1, 1)
+                integrated_t = fused_t[-1] + dt * kinematics.linear_velocity[frame - 1]
+                omega_delta = kinematics.angular_velocity[frame - 1] * dt
+                angle = omega_delta.norm(dim=-1, keepdim=True)
+                half = 0.5 * angle
+                scale = torch.where(angle > 1e-7, torch.sin(half) / angle, 0.5 - angle.square() / 48.0)
+                delta_q = torch.cat((omega_delta * scale, torch.cos(half)), dim=-1)
+                x1, y1, z1, w1 = delta_q.unbind(-1)
+                x2, y2, z2, w2 = fused_q[-1].unbind(-1)
+                integrated_q = torch.stack((
+                    w1*x2 + x1*w2 + y1*z2 - z1*y2,
+                    w1*y2 - x1*z2 + y1*w2 + z1*x2,
+                    w1*z2 + x1*y2 - y1*x2 + z1*w2,
+                    w1*w2 - x1*x2 - y1*y2 - z1*z2,
+                ), dim=-1)
+                absolute_weight = visibility[:, frame].clamp(0.05, 1.0).unsqueeze(-1)
+                fused_t.append((1.0 - absolute_weight) * integrated_t + absolute_weight * poses.translation[frame])
+                absolute_q = poses.rotation[frame]
+                absolute_q = torch.where(
+                    (integrated_q * absolute_q).sum(-1, keepdim=True) < 0, -absolute_q, absolute_q
+                )
+                corrected_q = (1.0 - absolute_weight) * integrated_q + absolute_weight * absolute_q
+                fused_q.append(corrected_q / corrected_q.norm(dim=-1, keepdim=True).clamp_min(1e-8))
+            poses = ObjectPose(torch.stack(fused_t), torch.stack(fused_q), poses.scale).normalized()
+
+        self.vae.set_flash_decoder()
+        canonical_meshes = []
+        for object_index in range(object_count):
+            geometric_func = lambda x, oi=object_index: self.vae.decode(
+                canonical_latents[oi].unsqueeze(0), sampled_points=x
+            ).sample
+            try:
+                vertices, faces = hierarchical_extract_geometry(
+                    geometric_func, device, dtype=canonical_latents.dtype,
+                    bounds=(-1.005, -1.005, -1.005, 1.005, 1.005, 1.005),
+                    dense_octree_depth=mesh_dense_depth,
+                    hierarchical_octree_depth=mesh_hierarchical_depth,
+                    max_num_expanded_coords=1e8,
+                )
+                canonical_meshes.append(trimesh.Trimesh(vertices.astype(np.float32), faces, process=False))
+            except Exception as exc:
+                logger.warning("Canonical rigid mesh extraction failed for object %d: %r", object_index, exc)
+                canonical_meshes.append(None)
+
+        dynamic_meshes = []
+        for frame in range(frame_count):
+            frame_meshes = []
+            for object_index, canonical_mesh in enumerate(canonical_meshes):
+                if canonical_mesh is None:
+                    frame_meshes.append(None)
+                    continue
+                posed = canonical_mesh.copy()
+                vertices = torch.as_tensor(np.asarray(canonical_mesh.vertices), device=device, dtype=torch.float32)
+                pose = ObjectPose(
+                    poses.translation[frame, object_index], poses.rotation[frame, object_index],
+                    poses.scale[frame, object_index] if poses.scale is not None else None,
+                )
+                posed.vertices = pose.canonical_to_world(vertices).detach().cpu().numpy()
+                frame_meshes.append(posed)
+            dynamic_meshes.append(frame_meshes)
+        return canonical_meshes, dynamic_meshes, canonical_latents, poses, raw_poses, kinematics, chosen.cpu().tolist()
+
     def _run_dynamic_stage(
         self,
         frames: List[PipelineImageInput],
@@ -3459,6 +3686,8 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         dynamic_num_parts: Optional[int] = None,
         dynamic_mix_cutoff: Union[int, float] = 10,
         dynamic_max_memory_frames: int = 6,
+        initial_dynamic_latents_as_frame_zero: bool = False,
+        initial_dynamic_meshes: Optional[List[trimesh.Trimesh]] = None,
         initial_object_memory: Optional[ObjectMemoryState] = None,
         amodal_masks=None,
         trusted_full_mask_areas=None,
@@ -3520,6 +3749,14 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         
         if N == 0:
             return [], torch.empty(0, device=device)
+        if initial_dynamic_latents_as_frame_zero and (initial_dynamic_latents is None or initial_dynamic_latents.numel() == 0):
+            raise ValueError("initial_dynamic_latents_as_frame_zero requires initial_dynamic_latents")
+        if initial_dynamic_meshes is not None and len(initial_dynamic_meshes) != N:
+            raise ValueError(
+                f"Expected {N} initial dynamic meshes, got {len(initial_dynamic_meshes)}"
+            )
+        if initial_dynamic_meshes is not None and not initial_dynamic_latents_as_frame_zero:
+            raise ValueError("initial_dynamic_meshes require initial_dynamic_latents_as_frame_zero=True")
 
         scheduler = self._clone_scheduler()
         timesteps_ref, num_inference_steps = retrieve_timesteps(scheduler, num_inference_steps, device)
@@ -3539,33 +3776,40 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         latents = latents.view(N, F, num_tokens, num_channels_latents)
 
         block_size = max(1, int(ar_block_size))
+        first_generated_frame = 1 if initial_dynamic_latents_as_frame_zero else 0
         blocks = [
             list(range(start, min(start + block_size, F)))
-            for start in range(0, F, block_size)
+            for start in range(first_generated_frame, F, block_size)
         ]
 
         history_latents_first_block: Optional[torch.Tensor] = None
         history_dynamic_embeds_first_block: Optional[torch.Tensor] = None
         history_static_embed_first_block: Optional[torch.Tensor] = None
+        initial_latents_resolved: Optional[torch.Tensor] = None
         if initial_dynamic_latents is not None and initial_dynamic_latents.numel() > 0:
-            history_latents_first_block = initial_dynamic_latents.to(
+            initial_latents_resolved = initial_dynamic_latents.to(
                 device=device, dtype=latents.dtype
-            ).unsqueeze(1)
-            if history_latents_first_block.shape[0] != N:
-                if history_latents_first_block.shape[0] == 1 and N > 1:
-                    history_latents_first_block = history_latents_first_block.repeat(
-                        N, 1, 1, 1
+            )
+            if initial_latents_resolved.shape[0] != N:
+                if initial_latents_resolved.shape[0] == 1 and N > 1:
+                    initial_latents_resolved = initial_latents_resolved.repeat(
+                        N, 1, 1
                     )
-                elif history_latents_first_block.shape[0] < N:
-                    repeats = (N + history_latents_first_block.shape[0] - 1) // history_latents_first_block.shape[0]
-                    history_latents_first_block = history_latents_first_block.repeat(
-                        repeats, 1, 1, 1
+                elif initial_latents_resolved.shape[0] < N:
+                    repeats = (N + initial_latents_resolved.shape[0] - 1) // initial_latents_resolved.shape[0]
+                    initial_latents_resolved = initial_latents_resolved.repeat(
+                        repeats, 1, 1
                     )[:N]
                 else:
-                    history_latents_first_block = history_latents_first_block[:N]
+                    initial_latents_resolved = initial_latents_resolved[:N]
 
-            history_dynamic_embeds_first_block = dynamic_embeds[:, :1].clone()
-            history_static_embed_first_block = static_embeds[:1].clone()
+            if initial_dynamic_latents_as_frame_zero:
+                latents[:, 0] = initial_latents_resolved
+                print("Using the supplied GT latent as dynamic frame 0; denoising starts at frame 1")
+            else:
+                history_latents_first_block = initial_latents_resolved.unsqueeze(1)
+                history_dynamic_embeds_first_block = dynamic_embeds[:, :1].clone()
+                history_static_embed_first_block = static_embeds[:1].clone()
         initial_history_consumed = False
 
         spatial_layers = list(getattr(self.transformer, "spatial_global_attn_block_ids", []))
@@ -3606,9 +3850,15 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                     "No amodal masks or trusted full-mask areas were provided; "
                     "dynamic object memory will be read-only to avoid corrupting it."
                 )
-        if memory_enabled and history_latents_first_block is not None:
+        initial_memory_latents = (
+            history_latents_first_block[:, 0]
+            if history_latents_first_block is not None
+            else initial_latents_resolved if initial_dynamic_latents_as_frame_zero
+            else None
+        )
+        if memory_enabled and initial_memory_latents is not None:
             canonical_parts = [static_latents_all]
-            canonical_parts.append(history_latents_first_block[:, 0])
+            canonical_parts.append(initial_memory_latents)
             canonical = torch.cat(canonical_parts, dim=0).unsqueeze(0)
             object_memory = self.transformer.initialize_object_memory(canonical, confidence=0.0)
             initial_confidence = latents.new_ones((1, static_count + N))
@@ -3873,11 +4123,15 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 static_fields.append(field)
             except Exception as e:
                 print(f"Warning: dynamic field extraction failed for item {i}: {e}")
+                static_fields.append(None)
 
         dynamic_fields = []
         for i in tqdm(range(latents.shape[0]), desc="Extracting dynamic fields", disable=progress_disable):
             dynamic_fields_per_part = []
             for j in tqdm(range(latents.shape[1]), desc=f" Part {i} frames", disable=progress_disable):
+                if initial_dynamic_meshes is not None and j == 0:
+                    dynamic_fields_per_part.append(None)
+                    continue
                 if torch.isnan(latents[i, j]).any():
                     raise ValueError(f"NaN detected in latents at dynamic part {i}, frame {j}")
                 
@@ -3906,12 +4160,20 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         if not prevent_collisions:
             static_meshes = []
             for static_field in static_fields:
-                static_meshes.append(field_to_mesh(
-                    static_field,
-                    bounds=(-1.005, -1.005, -1.005, 1.005, 1.005, 1.005),
-                    octree_depth=mesh_hierarchical_depth,
-                    device=device,
-                ))
+                if static_field is None:
+                    static_meshes.append(None)
+                    continue
+                try:
+                    mesh = field_to_mesh(
+                        static_field,
+                        bounds=(-1.005, -1.005, -1.005, 1.005, 1.005, 1.005),
+                        octree_depth=mesh_hierarchical_depth,
+                        device=device,
+                    )
+                    static_meshes.append(mesh if _has_mesh_geometry(mesh) else None)
+                except Exception as exc:
+                    print(f"Warning: static mesh extraction failed: {exc}")
+                    static_meshes.append(None)
             static_meshes_per_frame = [static_meshes for _ in range(F)]
         else:
             static_meshes = []
@@ -3919,17 +4181,31 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 frame_static_meshes = []
                 for static_field in static_fields:
                     current_field = static_field
+                    if current_field is None:
+                        frame_static_meshes.append(None)
+                        continue
 
                     # Use all the dynamic ones from this frame
-                    for obj_idx in range(len(dynamic_fields)):
-                        current_field = eliminate_collisions(dynamic_fields[obj_idx][frame], current_field)
-
-                    frame_static_meshes.append(field_to_mesh(
-                        current_field,
-                        bounds=(-1.005, -1.005, -1.005, 1.005, 1.005, 1.005),
-                        octree_depth=mesh_hierarchical_depth,
-                        device=device,
-                    ))
+                    if not (initial_dynamic_meshes is not None and frame == 0):
+                        for obj_idx in range(len(dynamic_fields)):
+                            dynamic_field = dynamic_fields[obj_idx][frame]
+                            if dynamic_field is None:
+                                continue
+                            try:
+                                current_field = eliminate_collisions(dynamic_field, current_field)
+                            except Exception as exc:
+                                print(f"Warning: collision filtering failed for static frame {frame}: {exc}")
+                    try:
+                        mesh = field_to_mesh(
+                            current_field,
+                            bounds=(-1.005, -1.005, -1.005, 1.005, 1.005, 1.005),
+                            octree_depth=mesh_hierarchical_depth,
+                            device=device,
+                        )
+                        frame_static_meshes.append(mesh if _has_mesh_geometry(mesh) else None)
+                    except Exception as exc:
+                        print(f"Warning: static mesh extraction failed for frame {frame}: {exc}")
+                        frame_static_meshes.append(None)
                 static_meshes.append(frame_static_meshes)
 
             static_meshes_per_frame = static_meshes
@@ -3937,12 +4213,24 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         for frame in range(F):
             frame_dynamic_meshes = []
             for obj_idx in range(len(dynamic_fields)):
-                frame_dynamic_meshes.append(field_to_mesh(
-                    dynamic_fields[obj_idx][frame],
-                    bounds=(-1.005, -1.005, -1.005, 1.005, 1.005, 1.005),
-                    octree_depth=mesh_hierarchical_depth,
-                    device=device,
-                ))
+                if initial_dynamic_meshes is not None and frame == 0:
+                    frame_dynamic_meshes.append(initial_dynamic_meshes[obj_idx].copy())
+                else:
+                    dynamic_field = dynamic_fields[obj_idx][frame]
+                    if dynamic_field is None:
+                        frame_dynamic_meshes.append(None)
+                        continue
+                    try:
+                        mesh = field_to_mesh(
+                            dynamic_field,
+                            bounds=(-1.005, -1.005, -1.005, 1.005, 1.005, 1.005),
+                            octree_depth=mesh_hierarchical_depth,
+                            device=device,
+                        )
+                        frame_dynamic_meshes.append(mesh if _has_mesh_geometry(mesh) else None)
+                    except Exception as exc:
+                        print(f"Warning: dynamic mesh extraction failed for object {obj_idx}, frame {frame}: {exc}")
+                        frame_dynamic_meshes.append(None)
             dynamic_meshes_per_frame.append(frame_dynamic_meshes)
 
         return static_meshes_per_frame, dynamic_meshes_per_frame, object_memory
@@ -4261,6 +4549,9 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         static_colors: List[np.ndarray] = []
         if scene_meshes:
             for idx, mesh in enumerate(scene_meshes):
+                if not _has_mesh_geometry(mesh):
+                    static_colors.append(np.array(DEFAULT_PART_COLORS[idx % len(DEFAULT_PART_COLORS)], dtype=np.uint8))
+                    continue
                 vertex_colors = getattr(mesh.visual, "vertex_colors", None)
                 if vertex_colors is not None and len(vertex_colors) > 0:
                     color_rgb = np.array(vertex_colors[0][:3], dtype=np.uint8)
@@ -4304,7 +4595,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 if static_parts:
                     use_base_scene = False
                     for part_idx, static_mesh in enumerate(static_parts):
-                        if static_mesh is None:
+                        if not _has_mesh_geometry(static_mesh):
                             continue
                         color_idx = part_idx if part_idx < len(static_colors) else part_idx % len(DEFAULT_PART_COLORS)
                         if color_idx < len(static_colors):
@@ -4321,7 +4612,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             if frame_idx < len(dynamic_meshes_per_frame):
                 dynamic_parts = dynamic_meshes_per_frame[frame_idx] or []
                 for part_idx, dyn_mesh in enumerate(dynamic_parts):
-                    if dyn_mesh is None:
+                    if not _has_mesh_geometry(dyn_mesh):
                         continue
                     color_rgb = _color_for_dynamic_index(part_idx)
                     scene.add_geometry(_apply_color(dyn_mesh, color_rgb))
@@ -4444,6 +4735,11 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         dynamic_attention_ids: Optional[List[int]] = None,
         scene_num_parts: Optional[int] = None,
         dynamic_num_parts: Optional[int] = None,
+        initial_dynamic_latents: Optional[torch.Tensor] = None,
+        initial_dynamic_latents_as_frame_zero: bool = False,
+        initial_dynamic_meshes: Optional[List[trimesh.Trimesh]] = None,
+        initial_static_context_meshes: Optional[List[trimesh.Trimesh]] = None,
+        initial_static_context_latents: Optional[torch.Tensor] = None,
         scene_block_size: int = 4,
         use_latents_with_timesteps: bool = False,
         return_dict: bool = True,
@@ -4461,8 +4757,43 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         mesh_hierarchical_depth: int = 9,
         strict_static_mask_condition: bool = False,
         strict_dynamic_spatial_condition: bool = False,
+        rigid_canonical_inference: bool = False,
+        rigid_canonical_fusion_frames: int = 8,
+        rigid_canonical_tokens_per_frame: int = 256,
+        rigid_canonical_pose_block_size: int = 8,
+        rigid_canonical_visibility_floor: float = 0.05,
+        rigid_canonical_guidance_scale: float = 1.0,
 
     ):
+        if (initial_dynamic_latents is not None or initial_dynamic_meshes is not None) and (unified_inference_schedule or rigid_canonical_inference):
+            raise ValueError(
+                "initial dynamic GT conditioning is supported by autoregressive dynamic inference, "
+                "not unified or rigid-canonical inference"
+            )
+        if initial_dynamic_meshes is not None and not initial_dynamic_latents_as_frame_zero:
+            raise ValueError("initial_dynamic_meshes require initial_dynamic_latents_as_frame_zero=True")
+        if initial_dynamic_latents_as_frame_zero and initial_dynamic_latents is None:
+            raise ValueError("initial_dynamic_latents_as_frame_zero requires initial_dynamic_latents")
+        if initial_static_context_meshes is not None and len(initial_static_context_meshes) != (scene_num_parts or 0):
+            raise ValueError(
+                f"Expected {scene_num_parts or 0} initial static context meshes, "
+                f"got {len(initial_static_context_meshes)}"
+            )
+        if initial_static_context_latents is not None and initial_static_context_latents.shape[0] != (scene_num_parts or 0):
+            raise ValueError(
+                f"Expected {scene_num_parts or 0} initial static context latents, "
+                f"got {initial_static_context_latents.shape[0]}"
+            )
+        if initial_static_context_latents is not None and (unified_inference_schedule or rigid_canonical_inference):
+            raise ValueError(
+                "GT static context latent conditioning is supported by autoregressive dynamic inference, "
+                "not unified or rigid-canonical inference"
+            )
+        if initial_static_context_latents is not None and initial_static_context_meshes is None:
+            raise ValueError(
+                "GT static context latent conditioning also requires the matching meshes "
+                "for exact scene output"
+            )
         if len(frames) == 0:
             raise ValueError("At least one frame is required for inference")
 
@@ -4475,6 +4806,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
               f"\n  Dynamic mix cutoff: {dynamic_mix_cutoff}"
               f"\n  Dynamic max memory frames: {dynamic_max_memory_frames}"
               f"\n  Unified inference schedule: {unified_inference_schedule}"
+              f"\n  Rigid canonical inference: {rigid_canonical_inference}"
               f"\n  Mesh extraction depth: {mesh_dense_depth}/{mesh_hierarchical_depth}"
               f"\n  Conditioning image size: "
               f"{self._conditioning_image_size if self._conditioning_image_size is not None else 'feature-extractor default'}"
@@ -4519,6 +4851,12 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 mesh_dense_depth=mesh_dense_depth,
                 mesh_hierarchical_depth=mesh_hierarchical_depth,
             )
+            if initial_static_context_meshes is not None:
+                scene_meshes = [mesh.copy() for mesh in initial_static_context_meshes]
+                static_meshes_per_frame = [
+                    [mesh.copy() for mesh in initial_static_context_meshes]
+                    for _ in frames
+                ]
             animation_file = self._render_animation(
                 scene_meshes,
                 static_meshes_per_frame,
@@ -4542,10 +4880,17 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 return output.scene_meshes, output.dynamic_meshes
             return output
 
-        if scene_part_count != 0:
+        skip_joint_scene_stage = (
+            initial_static_context_latents is not None
+            and initial_dynamic_latents_as_frame_zero
+        )
+        if scene_part_count != 0 and not skip_joint_scene_stage:
             self._set_attention_blocks(scene_attention_ids)
             scene_attention_kwargs = dict({})
-            scene_attention_kwargs.setdefault("num_parts", scene_part_count)
+            scene_inference_static_count = (
+                0 if initial_static_context_latents is not None else scene_part_count
+            )
+            scene_attention_kwargs.setdefault("num_parts", scene_inference_static_count)
             scene_attention_kwargs.setdefault("num_frames", 1)
 
             scene_meshes, static_latents, dynamic_latents = self._run_joint_scene_stage(
@@ -4557,7 +4902,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 all_static_masks,
                 guidance_scale_scene,
                 block_size=scene_block_size,
-                num_static=scene_part_count,
+                num_static=scene_inference_static_count,
                 num_dynamic=dynamic_num_parts,
                 generator=generator,
                 device=device,
@@ -4568,36 +4913,79 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 mesh_hierarchical_depth=mesh_hierarchical_depth,
                 strict_static_mask_condition=strict_static_mask_condition,
             )
+            if initial_static_context_latents is not None:
+                # The joint scene pass still initializes dynamic latents, but static
+                # parts are omitted from that inference and supplied to the dynamic
+                # stage directly from the GT point-cloud encoding.
+                scene_meshes = [mesh.copy() for mesh in initial_static_context_meshes]
 
             merged_scene = (
                 get_colored_mesh_composition(scene_meshes, is_random=False) if len(scene_meshes) > 0 else None
             )
 
-            self._render_views_around_mesh(
-                merged_scene,
-                animation_path.replace(".gif", "_scene.gif"),
-                animation_fps,
-                render_kwargs,
-            )
-
-            print(animation_path.replace(".gif", "_scene.gif"))
+            # Statistical evaluation normally disables animation rendering and
+            # therefore passes no animation path.  Static-scene reconstruction
+            # must still be usable in that mode; the meshes are exported by the
+            # caller independently of this optional preview GIF.
+            if animation_path is not None and merged_scene is not None:
+                scene_animation_path = animation_path.replace(".gif", "_scene.gif")
+                self._render_views_around_mesh(
+                    merged_scene,
+                    scene_animation_path,
+                    animation_fps,
+                    render_kwargs,
+                )
+                print(scene_animation_path)
+        elif skip_joint_scene_stage:
+            # Both static context and dynamic frame zero are supplied by GT, so
+            # no joint scene reconstruction is needed to initialize the stages.
+            scene_meshes = [mesh.copy() for mesh in initial_static_context_meshes]
+            static_latents = initial_static_context_latents
+            dynamic_latents = torch.empty(0, device=device)
+            print("Skipping joint scene inference: GT static context and dynamic frame zero are supplied")
         else:
             scene_meshes = []
             static_latents = torch.empty(0, device=device)
             dynamic_latents = torch.empty(0, device=device)
 
+        if initial_static_context_latents is not None:
+            static_latents = initial_static_context_latents
+            print("Using supplied GT static context latents for dynamic-stage conditioning")
+
         # Dynamic stage
-        self._set_attention_blocks(dynamic_attention_ids)
-        dynamic_attention_kwargs = dict({})
-        dynamic_attention_kwargs.setdefault("num_parts", scene_part_count + 1)
-        dynamic_attention_kwargs.setdefault("num_frames", len(frames))
-        static_meshes_per_frame, dynamic_meshes_per_frame, object_memory = self._run_dynamic_stage(
+        canonical_dynamic_meshes = None
+        object_poses = None
+        raw_object_poses = None
+        object_kinematics = None
+        canonical_frame_indices = None
+        if rigid_canonical_inference:
+            self._set_attention_blocks(sorted(set(scene_attention_ids) | set(dynamic_attention_ids)))
+            (canonical_dynamic_meshes, dynamic_meshes_per_frame, dynamic_latents,
+             object_poses, raw_object_poses, object_kinematics, canonical_frame_indices) = self._run_rigid_canonical_stage(
+                frames, masks, num_tokens, dynamic_inference_steps,
+                rigid_canonical_guidance_scale, generator, device,
+                dynamic_num_parts or len(masks or []),
+                fusion_frame_count=rigid_canonical_fusion_frames,
+                tokens_per_frame=rigid_canonical_tokens_per_frame,
+                pose_block_size=rigid_canonical_pose_block_size,
+                visibility_floor=rigid_canonical_visibility_floor,
+                mesh_dense_depth=mesh_dense_depth,
+                mesh_hierarchical_depth=mesh_hierarchical_depth,
+            )
+            static_meshes_per_frame = [list(scene_meshes[:scene_part_count or 0]) for _ in frames]
+            object_memory = None
+        else:
+            self._set_attention_blocks(dynamic_attention_ids)
+            dynamic_attention_kwargs = dict({})
+            dynamic_attention_kwargs.setdefault("num_parts", scene_part_count + 1)
+            dynamic_attention_kwargs.setdefault("num_frames", len(frames))
+            static_meshes_per_frame, dynamic_meshes_per_frame, object_memory = self._run_dynamic_stage(
             frames,
             masks,
             masks_static,
             static_latents,
             None,
-            dynamic_latents,
+            initial_dynamic_latents if initial_dynamic_latents is not None else dynamic_latents,
             dynamic_attention_kwargs,
             num_tokens,
             dynamic_inference_steps,
@@ -4612,6 +5000,8 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             dynamic_num_parts=dynamic_num_parts,
             dynamic_mix_cutoff=dynamic_mix_cutoff,
             dynamic_max_memory_frames=dynamic_max_memory_frames,
+            initial_dynamic_latents_as_frame_zero=initial_dynamic_latents_as_frame_zero,
+            initial_dynamic_meshes=initial_dynamic_meshes,
             initial_object_memory=object_memory,
             amodal_masks=amodal_masks,
             trusted_full_mask_areas=trusted_full_mask_areas,
@@ -4620,6 +5010,12 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             mesh_hierarchical_depth=mesh_hierarchical_depth,
             strict_dynamic_spatial_condition=strict_dynamic_spatial_condition,
         )
+        if initial_static_context_meshes is not None:
+            scene_meshes = [mesh.copy() for mesh in initial_static_context_meshes]
+            static_meshes_per_frame = [
+                [mesh.copy() for mesh in initial_static_context_meshes]
+                for _ in frames
+            ]
         animation_file = self._render_animation(
             scene_meshes,
             static_meshes_per_frame,
@@ -4638,6 +5034,11 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             scene_latents=static_latents,
             dynamic_latents=dynamic_latents,
             object_memory=object_memory,
+            canonical_dynamic_meshes=canonical_dynamic_meshes,
+            object_poses=object_poses,
+            raw_object_poses=raw_object_poses,
+            object_kinematics=object_kinematics,
+            canonical_frame_indices=canonical_frame_indices,
         )
         if not return_dict:
             return output.scene_meshes, output.dynamic_meshes

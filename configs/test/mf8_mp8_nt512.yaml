@@ -18,7 +18,7 @@ model:
       spatial: [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20]
       temporal: [1, 3, 5, 7, 9, 11, 13, 15, 17, 19]
     max_num_frames: 8
-    mixing_mode: inference_emulation # inference_emulation | joint; applied when both frame and part axes are >1
+    mixing_mode: inference_emulation # inference_emulation | joint | inference_matrix (optional dynamic-stage training)
     flash_attention:
       backend: auto # auto | flash | mem_efficient | math; flash forces Flash SDPA and errors on unsupported shapes
       verify_once: false # profile one transformer forward and log whether Flash SDPA was used
@@ -177,6 +177,16 @@ lr_scheduler:
   num_warmup_steps: 1000
 
 train:
+  # Used only with model.transformer.mixing_mode=inference_matrix.
+  # Match these settings to the deployed dynamic inference command.
+  inference_matrix:
+    block_size: 4
+    max_memory_frames: 8
+    num_inference_steps: 50
+    dynamic_mix_cutoff: 10 # legacy inclusive index; 10 means 11 active steps
+    initial_history: true
+    history_source: teacher # teacher | generated (detached CFG rollout; expensive)
+    guidance_scale: 7.0
   image_load_size: 518
   surface_num_points: 204800 # 8192
   debug_step_timing: true
@@ -254,6 +264,9 @@ train:
   prob_4d: 0.5
   consistency_loss_weight: 0
   df_enabled: false
+  # null preserves legacy all-mode DF; with inference_matrix it defaults to [4d].
+  # Use [3d,4d] to also train spatial completion. Physics is reserved for matrix training.
+  df_modes: null
   representation_alignment:
     enabled: false
     modes: ["physics"]
@@ -320,6 +333,29 @@ train:
     smoothness_weight: 0.01
     huber_beta: 0.05
     scene_scale_min: 0.001
+    linear_velocity_weight: 0.0
+    angular_velocity_weight: 0.0
+    translation_integration_weight: 0.0
+    rotation_integration_weight: 0.0
+    velocity_acceleration_weight: 0.0
+    # Stable pose/kinematic terms operate on translation/SO(3) increments and
+    # second differences instead of explicitly amplifying pose noise by dt^-2.
+    derived_linear_velocity_weight: 0.0
+    derived_angular_velocity_weight: 0.0
+    translation_acceleration_weight: 0.0
+    rotation_acceleration_weight: 0.0
+    canonical_predicted_probability: 0.0
+    canonical_predicted_probability_end: 0.0
+    canonical_predicted_probability_ramp_steps: 0
+    canonical_detach_predicted: true
+  # Diagnostic only: base diffusion vs weighted representation (direct,
+  # relational, combined) and/or rigid-canonical gradients; never changes .grad.
+  # Samples a rank-local final microbatch on the next eligible update after
+  # every_n_steps. Alignment defaults probe block 0 and the feature-tap blocks.
+  # Logs cosine_valid=0 and NaN cosine for zero/nonfinite gradient norms.
+  gradient_interference:
+    enabled: true
+    every_n_steps: 50
   training_objective: "-v"
   log_freq: 1
   early_eval_freq: 500

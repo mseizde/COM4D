@@ -41,11 +41,24 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--model", action="append", required=True, help="Existing prediction model tag. Repeatable.")
     ap.add_argument(
         "--alignment",
-        choices=("none", "translation", "similarity", "first_frame_similarity"),
+        choices=("none", "translation", "similarity", "yaw_similarity", "first_frame_similarity", "multi_anchor_similarity"),
         default="similarity",
+    )
+    ap.add_argument(
+        "--alignment-up-axis", choices=("x", "y", "z"), default="y",
+        help="Shared prediction/GT up axis for yaw_similarity; does not convert coordinates.",
     )
     ap.add_argument("--object-assignment", choices=("fixed", "best"), default="best")
     ap.add_argument("--alignment-samples-per-frame", type=int, default=1024)
+    ap.add_argument("--alignment-anchor-count", type=int, default=3)
+    ap.add_argument(
+        "--alignment-anchor-policy",
+        choices=("early", "early_uniform", "uniform"),
+        default="early_uniform",
+    )
+    ap.add_argument("--alignment-trim-fraction", type=float, default=0.2)
+    ap.add_argument("--alignment-max-iterations", type=int, default=30)
+    ap.add_argument("--alignment-rotation-starts", choices=("identity", "cube24"), default="cube24")
     ap.add_argument("--num-samples", type=int, default=10000)
     ap.add_argument("--threshold", type=float, default=0.1)
     ap.add_argument("--skip-voxel-iou", action="store_true")
@@ -120,10 +133,22 @@ def build_command(
         str(output_dir),
         "--alignment",
         args.alignment,
+        "--alignment-up-axis",
+        args.alignment_up_axis,
         "--object-assignment",
         args.object_assignment,
         "--alignment-samples-per-frame",
         str(args.alignment_samples_per_frame),
+        "--alignment-anchor-count",
+        str(args.alignment_anchor_count),
+        "--alignment-anchor-policy",
+        args.alignment_anchor_policy,
+        "--alignment-trim-fraction",
+        str(args.alignment_trim_fraction),
+        "--alignment-max-iterations",
+        str(args.alignment_max_iterations),
+        "--alignment-rotation-starts",
+        args.alignment_rotation_starts,
         "--num-samples",
         str(args.num_samples),
         "--threshold",
@@ -142,6 +167,12 @@ def main() -> None:
         raise SystemExit("--first-n-per-case must be non-negative")
     if args.alignment_samples_per_frame <= 0:
         raise SystemExit("--alignment-samples-per-frame must be positive")
+    if args.alignment_anchor_count <= 0:
+        raise SystemExit("--alignment-anchor-count must be positive")
+    if not 0.0 <= args.alignment_trim_fraction < 1.0:
+        raise SystemExit("--alignment-trim-fraction must be in [0, 1)")
+    if args.alignment_max_iterations <= 0:
+        raise SystemExit("--alignment-max-iterations must be positive")
 
     eval_root = args.eval_root.expanduser().resolve()
     predictions_root = (

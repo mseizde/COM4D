@@ -223,14 +223,29 @@ def clean_rendered_masks(output_dir: Path) -> None:
         return
     total = 0
     changed = 0
+    unreadable = 0
     for path in sorted(mask_root.glob("*/*.png")):
-        image = Image.open(path).convert("L")
+        try:
+            with Image.open(path) as source:
+                image = source.convert("L")
+                image.load()
+        except (OSError, ValueError) as exc:
+            # Interrupted Blender renders can leave a truncated PNG behind.
+            # Ignore that partial artifact; the resumed full render overwrites it.
+            unreadable += 1
+            print(f"Ignoring unreadable partial mask {path}: {exc}", flush=True)
+            total += 1
+            continue
         cleaned = image.point(lambda value: 255 if value == 255 else 0, mode="L")
         if image.tobytes() != cleaned.tobytes():
             cleaned.save(path)
             changed += 1
         total += 1
-    print(f"Cleaned rendered masks: changed {changed}/{total} files under {mask_root}", flush=True)
+    print(
+        f"Cleaned rendered masks: changed {changed}/{total} files under {mask_root}; "
+        f"ignored {unreadable} unreadable partial file(s)",
+        flush=True,
+    )
 
 
 def apply_scenario_camera_defaults(args: argparse.Namespace) -> None:
