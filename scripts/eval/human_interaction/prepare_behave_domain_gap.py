@@ -19,7 +19,7 @@ import numpy as np
 from PIL import Image
 import trimesh
 
-PROJECT = Path(__file__).resolve().parents[3]
+PROJECT = Path(__file__).resolve().parents[4]
 SAMPLES = ("Date03_Sub03_chairblack_lift_k0_window00",
            "Date03_Sub03_suitcase_move_k0_window00")
 VARIANTS = ("captured", "cutout", "rendered")

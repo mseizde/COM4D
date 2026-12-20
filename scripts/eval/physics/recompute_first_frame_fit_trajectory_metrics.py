@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 HUMANOID_ROOT = Path("/mnt/mocap_b/work/com4d/outputs/thesis_eval/deformingthings4d_unseen_humanoids/inference_part_motion/metrics_first_frame_fit")
 ANIMAL_ROOT = Path("/mnt/mocap_b/work/com4d/outputs/thesis_eval/deformingthings4d_unseen_animals/metrics_first_frame_fit")
 BEHAVE_ROOT = Path("/data/mseizde/com4d/outputs/evaluation/behave_domain_gap/alignment_diagnostics/derived_metrics/reconstruction_human_fit_combined")
@@ -53,7 +53,7 @@ def make_job(summary_path: Path, nested_reconstruction: bool) -> list[str]:
         )
     return [
         sys.executable,
-        str(REPO_ROOT / "scripts/eval/evaluate_physics.py"),
+        str(REPO_ROOT / "scripts/eval/physics/evaluate_physics.py"),
         "--inference-dir", pred_dir,
         "--gt-glb-dir", gt_dir,
         "--output-dir", str(output_dir),

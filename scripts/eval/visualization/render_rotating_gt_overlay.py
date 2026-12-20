@@ -22,7 +22,7 @@ import trimesh
 from PIL import Image, ImageDraw, ImageFont
 from sklearn.neighbors import NearestNeighbors
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.utils.metric_utils import load_mesh_or_scene, scene_to_single_mesh  # noqa: E402

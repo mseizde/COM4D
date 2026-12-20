@@ -63,7 +63,7 @@ def main():
             raise RuntimeError('Full SMPL-H GT and rendered inputs are not ready; complete preparation first')
     for variant in args.variant or VARIANTS:
         root = args.root / variant
-        cmd = [sys.executable, 'scripts/eval/run_physics_statistical_eval.py',
+        cmd = [sys.executable, 'scripts/eval/physics/run_physics_statistical_eval.py',
                '--dataset-kind', 'humoto', '--humoto-mask-mode', 'prepared',
                '--humoto-prepared-root', str(root), '--eval-root', str(root),
                '--no-discover-prediction-models', '--base-model-tag', 'baseline',

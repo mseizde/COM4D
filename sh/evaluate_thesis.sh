@@ -38,8 +38,8 @@ THREE_D_FRONT_ROOT="${THREE_D_FRONT_ROOT:-}"
 THREE_D_FRONT_MANIFEST="${THREE_D_FRONT_MANIFEST:-$REPO/dataset_json/3dfront_midi_test_holdout_no_train_overlap.json}"
 EVAL_GPUS="${EVAL_GPUS:-${CUDA_VISIBLE_DEVICES:-0}}"
 EVAL_LOCAL_GPU_IDS="${EVAL_LOCAL_GPU_IDS:-}"
-PHYSICS_SAMPLE_MANIFEST="${PHYSICS_SAMPLE_MANIFEST:-$REPO/scripts/eval/physics_thesis_eval_samples.json}"
-PHYSICS_COMPLETION_MANIFEST="${PHYSICS_COMPLETION_MANIFEST:-$REPO/scripts/eval/physics_thesis_eval_samples_full.json}"
+PHYSICS_SAMPLE_MANIFEST="${PHYSICS_SAMPLE_MANIFEST:-$REPO/scripts/eval/physics/physics_thesis_eval_samples.json}"
+PHYSICS_COMPLETION_MANIFEST="${PHYSICS_COMPLETION_MANIFEST:-$REPO/scripts/eval/physics/physics_thesis_eval_samples_full.json}"
 SKIP_PHYSICS="${SKIP_PHYSICS:-0}"
 SKIP_EXTENDED="${SKIP_EXTENDED:-0}"
 SKIP_3DFRONT="${SKIP_3DFRONT:-0}"
@@ -274,7 +274,7 @@ for sample in "${SAMPLES[@]}"; do
 
     if [[ ! -s "$metrics" ]]; then
       echo "[$sample / $model] Fitting one fixed-scale yaw + translation transform to object_000"
-      micromamba run -n "$ENV_NAME" python scripts/eval/fit_behave_human_yaw_transform.py \
+      micromamba run -n "$ENV_NAME" python scripts/eval/human_interaction/fit_behave_human_yaw_transform.py \
         --pred-dir "$pred_dir" \
         --gt-dir "$gt_dir" \
         --output "$metrics" \
@@ -285,7 +285,7 @@ for sample in "${SAMPLES[@]}"; do
     fi
 
     echo "[$sample / $model] Computing trajectory metrics with that fixed transform"
-    micromamba run -n "$ENV_NAME" python scripts/eval/evaluate_physics.py \
+    micromamba run -n "$ENV_NAME" python scripts/eval/physics/evaluate_physics.py \
       --inference-dir "$pred_dir" \
       --gt-glb-dir "$gt_dir" \
       --output-dir "$trajectory_out" \
@@ -298,7 +298,7 @@ for sample in "${SAMPLES[@]}"; do
 
     if [[ ! -s "$overlay" ]]; then
       echo "[$sample / $model] Rendering human-only alignment overlay"
-      micromamba run -n "$ENV_NAME" python scripts/eval/render_rotating_gt_overlay.py \
+      micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
         --pred-dir "$pred_dir" \
         --gt-dir "$gt_dir" \
         --alignment-metadata "$metrics" \
@@ -326,7 +326,7 @@ REPO="${COM4D_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 MODEL_TAG="${MODEL_TAG:-deform_from_base_lr1e5}"
 CHECKPOINT="${CHECKPOINT:-$REPO/outputs/ckpts/$MODEL_TAG/checkpoints/010000/transformer_ema}"
 EVAL_ROOT="${THESIS_EVAL_ROOT:-$REPO/outputs/thesis_eval}"
-MANIFEST="${PHYSICS_COMPLETION_MANIFEST:-${PHYSICS_SAMPLE_MANIFEST:-$REPO/scripts/eval/physics_thesis_eval_samples_full.json}}"
+MANIFEST="${PHYSICS_COMPLETION_MANIFEST:-${PHYSICS_SAMPLE_MANIFEST:-$REPO/scripts/eval/physics/physics_thesis_eval_samples_full.json}}"
 CUDA_VISIBLE_GPUS="${PHYSICS_CUDA_VISIBLE_DEVICES:-${EVAL_GPUS:-4,5,6,7}}"
 GPU_IDS="${PHYSICS_GPU_IDS:-${EVAL_LOCAL_GPU_IDS:-0,1,2,3}}"
 PARALLEL_WORKERS="${PHYSICS_PARALLEL_WORKERS:-4}"
@@ -349,7 +349,7 @@ export PHYSICS_SAMPLE_MANIFEST="$MANIFEST"
   echo "Manifest: $MANIFEST"
   echo "Existing complete outputs are reused; missing/incomplete predictions, alignments, and metrics are retried."
   run_physics_targeted
-  python scripts/eval/report_physics_failure_rates.py \
+  python scripts/eval/physics/report_physics_failure_rates.py \
     "$MANIFEST" "$MODEL_TAG" \
     "$EVAL_ROOT/physics_eval" \
     "$EVAL_ROOT/physics_eval_camera_fit_v2"
@@ -424,7 +424,7 @@ run_set() {
         --iou-num-grids 64 \
         --iou-scale 2.0
 
-      micromamba run -n "$ENV_NAME" python "$REPO/scripts/eval/evaluate_physics.py" \
+      micromamba run -n "$ENV_NAME" python "$REPO/scripts/eval/physics/evaluate_physics.py" \
         --inference-dir "$pred" \
         --gt-glb-dir "$gt" \
         --output-dir "$out/trajectory" \
@@ -463,7 +463,7 @@ cd "$REPO"
 {
   echo "Read-only dynamic geometry explosion audit"
   echo "Five models; BEHAVE shared 9, Physics shared 60 (13 General + 47 camera-fit), all available DeformingThings4D sequences"
-  micromamba run -n com4d-render python scripts/eval/audit_dynamic_explosions.py \
+  micromamba run -n com4d-render python scripts/eval/physics/audit_dynamic_explosions.py \
     --output-dir "$OUT_DIR" \
     "$@"
 } 2>&1 | tee "$LOG"
@@ -677,7 +677,7 @@ render_deformingthings_and_metrics() {
     fi
 
     echo "Fitting and rendering DeformingThings4D overlay: $sample/$MODEL_TAG"
-    micromamba run -n "$ENV_NAME" python scripts/eval/render_rotating_gt_overlay.py \
+    micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
       --pred-dir "$pred" --gt-dir "$gt" --pred-track object_000 \
       --no-alignment --gt-frame-offset "$offset" --normalize-from-first-gt-frame \
       --height-axis y --scale-multiplier 1.0 --fit-prediction-component largest \
@@ -694,7 +694,7 @@ render_deformingthings_and_metrics() {
       --gt-frame-offset "$offset" --skip-raw-metrics --core-metrics-only \
       --num-samples 10000 --threshold 0.1 --metric l2 --iou-num-grids 64 --iou-scale 2.0
 
-    micromamba run -n "$ENV_NAME" python scripts/eval/evaluate_physics.py \
+    micromamba run -n "$ENV_NAME" python scripts/eval/physics/evaluate_physics.py \
       --inference-dir "$pred" --gt-glb-dir "$gt" --output-dir "$out/trajectory" \
       --trajectory-transform-json "$fit_json" --gt-frame-offset "$offset" \
       --up-axis y --metadata-up-axis y --alignment-up-axis y \
@@ -718,7 +718,7 @@ behave_inference_args=(
 )
 for sample in "${behave_samples[@]}"; do behave_inference_args+=(--sample "$sample"); done
 CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_GPUS" TORCHINDUCTOR_COMPILE_THREADS=1 \
-  micromamba run -n "$INFERENCE_ENV" python scripts/eval/run_physics_statistical_eval.py \
+  micromamba run -n "$INFERENCE_ENV" python scripts/eval/physics/run_physics_statistical_eval.py \
   "${behave_inference_args[@]}" 2>&1 | tee "$LOG_DIR/behave_inference.log"
 
 # The statistical runner records failed inference jobs but continues. A BEHAVE
@@ -739,7 +739,7 @@ for sample in "${behave_samples[@]}"; do
       --sample "$sample"
     )
     CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_GPUS" TORCHINDUCTOR_COMPILE_THREADS=1 \
-      micromamba run -n "$INFERENCE_ENV" python scripts/eval/run_physics_statistical_eval.py \
+      micromamba run -n "$INFERENCE_ENV" python scripts/eval/physics/run_physics_statistical_eval.py \
       "${retry_args[@]}" 2>&1 | tee "$LOG_DIR/behave_retry_${sample}.log" || true
   fi
 done
@@ -769,7 +769,7 @@ for sample in "${behave_samples[@]}"; do
   if [[ -s "$fit_json" && -s "$out/summary.csv" && -s "$traj_out/summary.csv" ]]; then
     echo "Reusing complete BEHAVE fit and metrics: $sample/$MODEL_TAG"
     if [[ ! -s "$yaw_gif" ]]; then
-      micromamba run -n "$ENV_NAME" python scripts/eval/render_rotating_gt_overlay.py \
+      micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
         --pred-dir "$pred" --gt-dir "$gt" --pred-track object_000 --gt-track object_000 \
         --no-alignment --gt-yaw-degrees 180 --normalize-from-first-gt-frame \
         --height-axis y --scale-multiplier 1.0 --fit-prediction-component largest \
@@ -780,7 +780,7 @@ for sample in "${behave_samples[@]}"; do
     continue
   fi
 
-  micromamba run -n "$ENV_NAME" python scripts/eval/render_rotating_gt_overlay.py \
+  micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
     --pred-dir "$pred" --gt-dir "$gt" --pred-track object_000 --gt-track object_000 \
     --no-alignment --normalize-from-first-gt-frame --height-axis y --scale-multiplier 1.0 \
     --fit-prediction-component largest --output "$fit_gif" \
@@ -795,7 +795,7 @@ for sample in "${behave_samples[@]}"; do
     --skip-raw-metrics --skip-object-level --core-metrics-only \
     --num-samples 10000 --threshold 0.1 --metric l2 --iou-num-grids 64 --iou-scale 2.0
 
-  micromamba run -n "$ENV_NAME" python scripts/eval/evaluate_physics.py \
+  micromamba run -n "$ENV_NAME" python scripts/eval/physics/evaluate_physics.py \
     --inference-dir "$pred" --gt-glb-dir "$gt" --output-dir "$traj_out" \
     --trajectory-transform-json "$fit_json" --gt-frame-offset 0 \
     --up-axis y --metadata-up-axis y --alignment-up-axis y \
@@ -803,7 +803,7 @@ for sample in "${behave_samples[@]}"; do
 
   yaw_dir="$diag/human_first_frame_yaw180_auto_y_scale_translation_icp_largest_component"
   if [[ ! -s "$yaw_dir/human_surface_overlay_rotating.gif" ]]; then
-  micromamba run -n "$ENV_NAME" python scripts/eval/render_rotating_gt_overlay.py \
+  micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
     --pred-dir "$pred" --gt-dir "$gt" --pred-track object_000 --gt-track object_000 \
     --no-alignment --gt-yaw-degrees 180 --normalize-from-first-gt-frame \
     --height-axis y --scale-multiplier 1.0 --fit-prediction-component largest \
@@ -835,7 +835,7 @@ THESIS_EVAL_ROOT="${THESIS_EVAL_ROOT:-$REPO/outputs/thesis_eval}"
 PHYSICS_EVAL_ROOT="${PHYSICS_EVAL_ROOT:-$THESIS_EVAL_ROOT/physics_eval}"
 CAMERA_FIT_ROOT="${CAMERA_FIT_ROOT:-$THESIS_EVAL_ROOT/physics_eval_camera_fit_v2}"
 # Both alignment protocols receive their sample IDs from this one manifest.
-SAMPLE_MANIFEST="${PHYSICS_SAMPLE_MANIFEST:-$REPO/scripts/eval/physics_thesis_eval_samples.json}"
+SAMPLE_MANIFEST="${PHYSICS_SAMPLE_MANIFEST:-$REPO/scripts/eval/physics/physics_thesis_eval_samples.json}"
 cd "$REPO"
 
 load_sample_ids() {
@@ -951,7 +951,7 @@ RUN_ROOT="$DATASET_ROOT/inference_4models"
 BLENDER="${BLENDER_BIN:-$REPO/tools/blender-3.6.5-linux-x64/blender}"
 BLEND=datasets/synthetic/physics/physics_scene.blend
 RENDERER=datasets/synthetic/physics/render_physics_outputs.py
-PREPARE_GT=scripts/eval/prepare_physics_dynamic_gt_scenes.py
+PREPARE_GT=scripts/eval/physics/prepare_physics_dynamic_gt_scenes.py
 ENV_NAME="${RENDER_ENV:-com4d-render}"
 EXPECTED_FRAMES=48
 
@@ -1032,7 +1032,7 @@ echo "Prediction GPUs: CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES; local ids=$GP
 export CUDA_VISIBLE_DEVICES
 
 # Reuse completed model/sample predictions; infer missing work.
-micromamba run -n com4d python scripts/eval/run_physics_statistical_eval.py \
+micromamba run -n com4d python scripts/eval/physics/run_physics_statistical_eval.py \
   --dataset-root "$DATASET_ROOT" \
   --eval-root "$RUN_ROOT" \
   --sample-glob '*' \
@@ -1070,7 +1070,7 @@ for sample in "${SAMPLES[@]}"; do
     pred="$RUN_ROOT/predictions/$sample/$model"
     if ! prediction_complete "$pred"; then
       echo "Repairing incomplete prediction: $sample/$model"
-      micromamba run -n com4d python scripts/eval/run_physics_statistical_eval.py \
+      micromamba run -n com4d python scripts/eval/physics/run_physics_statistical_eval.py \
         --dataset-root "$DATASET_ROOT" --eval-root "$RUN_ROOT" \
         --sample-glob '*' --sample "$sample" --no-discover-prediction-models \
         --model "$(model_arg "$model")" --only-inference --force \
@@ -1168,7 +1168,7 @@ for sample in "${SAMPLES[@]}"; do
     fit_json="$fit_dir/human_surface_overlay_rotating.transforms.json"
     if ! fit_complete "$fit_json"; then
       echo "Fitting first frame: $sample/$model"
-      micromamba run -n "$ENV_NAME" python scripts/eval/render_rotating_gt_overlay.py \
+      micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
         --pred-dir "$pred" --gt-dir "$GT" --pred-track all --gt-track all \
         --no-alignment --normalize-from-first-gt-frame --height-axis y --scale-multiplier 1.0 \
         --fit-prediction-component largest --output "$fit_gif" \
@@ -1220,7 +1220,7 @@ raise SystemExit(0 if ok else 1)
 PY
     then
       echo "Computing Fréchet metric: $sample/$model"
-      micromamba run -n "$ENV_NAME" python scripts/eval/evaluate_physics.py \
+      micromamba run -n "$ENV_NAME" python scripts/eval/physics/evaluate_physics.py \
         --inference-dir "$pred" --gt-glb-dir "$raw_gt_scenes" --output-dir "$out/trajectory" \
         --trajectory-transform-json "$fit_json" --gt-frame-offset 0 \
         --up-axis y --metadata-up-axis y --alignment-up-axis y \
@@ -1251,7 +1251,7 @@ RUN_ROOT="$DATASET_ROOT/inference_4models_static_context"
 BLENDER="${BLENDER_BIN:-$REPO/tools/blender-3.6.5-linux-x64/blender}"
 BLEND=datasets/synthetic/physics/physics_scene.blend
 RENDERER=datasets/synthetic/physics/render_physics_outputs.py
-PREPARE_GT=scripts/eval/prepare_physics_dynamic_gt_scenes.py
+PREPARE_GT=scripts/eval/physics/prepare_physics_dynamic_gt_scenes.py
 ENV_NAME="${RENDER_ENV:-com4d-render}"
 EXPECTED_FRAMES=48
 
@@ -1444,7 +1444,7 @@ MODEL_ARGS=()
 for model in "${models[@]}"; do MODEL_ARGS+=(--model "$(model_arg "$model")"); done
 
 echo "Running static-context inference for ${#SAMPLES[@]} samples with up to $PARALLEL_WORKERS workers"
-micromamba run -n com4d python scripts/eval/run_physics_statistical_eval.py \
+micromamba run -n com4d python scripts/eval/physics/run_physics_statistical_eval.py \
   --dataset-root "$DATASET_ROOT" --eval-root "$RUN_ROOT" --sample-glob '*' \
   --no-discover-prediction-models "${MODEL_ARGS[@]}" "${SAMPLE_ARGS[@]}" \
   --scene-num-parts-from-masks --only-inference --reuse-predictions \
@@ -1457,7 +1457,7 @@ for record in "${SAMPLES[@]}"; do
     pred="$RUN_ROOT/predictions/$sample/$model"
     if ! prediction_complete "$pred"; then
       echo "Repairing incomplete static-context prediction: $sample/$model"
-      if ! micromamba run -n com4d python scripts/eval/run_physics_statistical_eval.py \
+      if ! micromamba run -n com4d python scripts/eval/physics/run_physics_statistical_eval.py \
         --dataset-root "$DATASET_ROOT" --eval-root "$RUN_ROOT" --sample-glob '*' --sample "$sample" \
         --no-discover-prediction-models --model "$(model_arg "$model")" \
         --scene-num-parts "$static_count" --only-inference --force \
@@ -1495,7 +1495,7 @@ for record in "${SAMPLES[@]}"; do
   fi
 
   static_gt="$RUN_ROOT/geometry_gt_static_objects/$sample"
-  micromamba run -n "$ENV_NAME" python scripts/eval/prepare_physics_static_metric_inputs.py \
+  micromamba run -n "$ENV_NAME" python scripts/eval/physics/prepare_physics_static_metric_inputs.py \
     --metadata "$metadata" --gt-output-dir "$static_gt"
 
   for model in "${models[@]}"; do
@@ -1511,7 +1511,7 @@ for record in "${SAMPLES[@]}"; do
     fit_json="$fit_dir/human_surface_overlay_rotating.transforms.json"
     if ! fit_complete "$fit_json"; then
       echo "Fitting first frame: $sample/$model"
-      if ! micromamba run -n "$ENV_NAME" python scripts/eval/render_rotating_gt_overlay.py \
+      if ! micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
         --pred-dir "$pred" --gt-dir "$GT" --pred-track all --gt-track all \
         --no-alignment --normalize-from-first-gt-frame --height-axis y --scale-multiplier 1.0 \
         --fit-prediction-component largest --output "$fit_gif" \
@@ -1535,7 +1535,7 @@ for record in "${SAMPLES[@]}"; do
       # The exported dynamic_scene_frame includes static reconstructions. Build a
       # dynamic-only view for the existing dynamic-only GT metric protocol.
       metric_pred="$RUN_ROOT/metrics_dynamic_prediction_views/$sample/$model"
-      if ! micromamba run -n "$ENV_NAME" python scripts/eval/prepare_physics_dynamic_prediction_scenes.py \
+      if ! micromamba run -n "$ENV_NAME" python scripts/eval/physics/prepare_physics_dynamic_prediction_scenes.py \
         --prediction-dir "$pred" --output-dir "$metric_pred" --frames "$EXPECTED_FRAMES"; then
         echo "Skipping reconstruction metrics for $sample/$model: no usable dynamic frames"
         continue
@@ -1552,7 +1552,7 @@ for record in "${SAMPLES[@]}"; do
       fi
 
       echo "Computing dynamic Fréchet metric: $sample/$model"
-      if ! micromamba run -n "$ENV_NAME" python scripts/eval/evaluate_physics.py \
+      if ! micromamba run -n "$ENV_NAME" python scripts/eval/physics/evaluate_physics.py \
         --inference-dir "$pred" --gt-glb-dir "$raw_gt_scenes" --output-dir "$out/trajectory" \
         --trajectory-transform-json "$fit_json" --gt-frame-offset 0 \
         --up-axis y --metadata-up-axis y --alignment-up-axis y \
@@ -1562,7 +1562,7 @@ for record in "${SAMPLES[@]}"; do
     fi
 
     static_pred="$RUN_ROOT/metrics_static_prediction_views/$sample/$model"
-    if ! micromamba run -n "$ENV_NAME" python scripts/eval/prepare_physics_static_metric_inputs.py \
+    if ! micromamba run -n "$ENV_NAME" python scripts/eval/physics/prepare_physics_static_metric_inputs.py \
       --metadata "$metadata" --gt-output-dir "$static_gt" \
       --prediction-dir "$pred" --prediction-output-dir "$static_pred"; then
       echo "Warning: static mesh preparation failed for $sample/$model; continuing"
@@ -1717,7 +1717,7 @@ PY
 
     gt_tracks="$TRACK_ROOT/$sample"
     gt_scenes="$EVAL/ground_truth_dynamic_scenes/$sample"
-    if ! micromamba run -n "$ENV_NAME" python scripts/eval/prepare_physics_dynamic_gt_scenes.py \
+    if ! micromamba run -n "$ENV_NAME" python scripts/eval/physics/prepare_physics_dynamic_gt_scenes.py \
       --metadata "$metadata" --gt-tracks "$gt_tracks" --output-dir /tmp/unused \
       --frames "$NFRAMES" --check-tracks-only >/dev/null 2>&1; then
       echo "Skip $sample: incomplete GT tracks ($gt_tracks)"; continue
@@ -1728,13 +1728,13 @@ PY
       [[ -s "$gt_scenes/frame_${id}.glb" ]] || { complete_gt=0; break; }
     done
     if (( ! complete_gt )); then
-      micromamba run -n "$ENV_NAME" python scripts/eval/prepare_physics_dynamic_gt_scenes.py \
+      micromamba run -n "$ENV_NAME" python scripts/eval/physics/prepare_physics_dynamic_gt_scenes.py \
         --metadata "$metadata" --gt-tracks "$gt_tracks" --output-dir "$gt_scenes" --frames "$NFRAMES"
     fi
 
     static_gt="$EVAL/ground_truth_static_objects/$sample"
     if (( static_count )) && [[ ! -s "$static_gt/objects.json" ]]; then
-      micromamba run -n "$ENV_NAME" python scripts/eval/prepare_physics_static_metric_inputs.py \
+      micromamba run -n "$ENV_NAME" python scripts/eval/physics/prepare_physics_static_metric_inputs.py \
         --metadata "$metadata" --gt-output-dir "$static_gt"
     fi
 
@@ -1748,7 +1748,7 @@ PY
 
       if [[ ! -s "$traj/summary.csv" || ! -s "$fit" ]]; then
         echo "[$sample/$model] All-frame yaw-constrained Umeyama + Fréchet"
-        if ! micromamba run -n "$ENV_NAME" python scripts/eval/evaluate_physics.py \
+        if ! micromamba run -n "$ENV_NAME" python scripts/eval/physics/evaluate_physics.py \
           --inference-dir "$pred" --gt-glb-dir "$gt_scenes" --output-dir "$traj" \
           --trajectory-alignment yaw_similarity --up-axis y --metadata-up-axis y \
           --alignment-up-axis y --com-method vertex_centroid --trajectory-only; then
@@ -1776,7 +1776,7 @@ PY
 
       if ! reconstruction_metrics_complete "$recon_summary"; then
         pred_dynamic="$EVAL/prediction_dynamic_scenes/$sample/$model"
-        if ! micromamba run -n "$ENV_NAME" python scripts/eval/prepare_physics_dynamic_prediction_scenes.py \
+        if ! micromamba run -n "$ENV_NAME" python scripts/eval/physics/prepare_physics_dynamic_prediction_scenes.py \
           --prediction-dir "$pred" --output-dir "$pred_dynamic" --frames "$NFRAMES"; then
           echo "Skip $sample/$model: no usable dynamic prediction frames"
           continue
@@ -1795,7 +1795,7 @@ PY
       if (( static_count )); then
         static_pred="$EVAL/prediction_static_objects/$sample/$model"
         if [[ ! -s "$static_pred/objects.json" ]]; then
-          if ! micromamba run -n "$ENV_NAME" python scripts/eval/prepare_physics_static_metric_inputs.py \
+          if ! micromamba run -n "$ENV_NAME" python scripts/eval/physics/prepare_physics_static_metric_inputs.py \
             --metadata "$metadata" --gt-output-dir "$static_gt" --prediction-dir "$pred" \
             --prediction-output-dir "$static_pred"; then
             echo "Warning: static objects unavailable for $sample/$model; skipping static metrics"

@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Any
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 PROJECT_ROOT = REPO_ROOT.parent
 SCRIPT_DIR = Path(__file__).resolve().parent
 PHYSICS_PIPELINE = REPO_ROOT / "datasets" / "synthetic" / "physics" / "run_physics_pipeline.py"
 PREPARE_INPUT = SCRIPT_DIR / "prepare_physics_inference_input.py"
 EVALUATE_PHYSICS = SCRIPT_DIR / "evaluate_physics.py"
-EVALUATE_RECONSTRUCTION = SCRIPT_DIR / "evaluate_reconstruction.py"
+EVALUATE_RECONSTRUCTION = REPO_ROOT / "scripts" / "eval" / "evaluate_reconstruction.py"
 
 DEFAULT_DATASET_ROOT = Path("/mnt/mocap_b/work/com4d/datasets/synthetic/physics_compare")
 DEFAULT_EVAL_ROOT = PROJECT_ROOT / "outputs" / "evaluation" / "physics_compare"

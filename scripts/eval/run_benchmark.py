@@ -96,7 +96,7 @@ def main() -> None:
 
     physics_cmd = [
         sys.executable,
-        str(EVAL_DIR / "evaluate_physics.py"),
+        str(EVAL_DIR / "physics" / "evaluate_physics.py"),
         "--inference-dir",
         str(inference_dir),
         "--output-dir",

@@ -15,7 +15,7 @@ Outputs are intentionally long-form so they work for more than one physics model
   <eval-root>/metrics/<sample>/<model>/{physics,reconstruction}/...
 
 Quick visual loop:
-  python COM4D/scripts/eval/run_physics_statistical_eval.py --quick
+  python COM4D/scripts/eval/physics/run_physics_statistical_eval.py --quick
 
 This runs representative physics samples, inference only, one worker.
 
@@ -45,14 +45,14 @@ import trimesh
 from PIL import Image
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 PROJECT_ROOT = REPO_ROOT.parent
 SCRIPT_DIR = Path(__file__).resolve().parent
 PREPARE_INPUT = SCRIPT_DIR / "prepare_physics_inference_input.py"
 EVALUATE_PHYSICS = SCRIPT_DIR / "evaluate_physics.py"
-EVALUATE_RECONSTRUCTION = SCRIPT_DIR / "evaluate_reconstruction.py"
-RENDER_PREDICTION_GIFS = SCRIPT_DIR / "render_prediction_gifs.py"
-RENDER_HUMOTO_SPLIT_MASKS = SCRIPT_DIR / "render_humoto_split_masks.py"
+EVALUATE_RECONSTRUCTION = REPO_ROOT / "scripts" / "eval" / "evaluate_reconstruction.py"
+RENDER_PREDICTION_GIFS = SCRIPT_DIR.parent / "visualization" / "render_prediction_gifs.py"
+RENDER_HUMOTO_SPLIT_MASKS = SCRIPT_DIR.parent / "visualization" / "render_humoto_split_masks.py"
 
 DEFAULT_DATASET_ROOT = Path("/mnt/mocap_b/work/com4d/datasets/synthetic/physics_compare")
 DEFAULT_HUMOTO_PROCESSED_ROOT = Path("/mnt/mocap_b/work/com4d/datasets/processed/HUMOTO")

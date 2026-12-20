@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.utils.metric_utils import load_mesh_or_scene, scene_to_single_mesh
@@ -158,7 +158,7 @@ def main() -> None:
             manual_gif = yaw_dir / "gt_surface_overlay_manual_correction_rotating.gif"
             run(
                 [
-                    python, "scripts/eval/render_rotating_gt_overlay.py",
+                    python, "scripts/eval/visualization/render_rotating_gt_overlay.py",
                     "--pred-dir", str(pred_dir), "--gt-dir", str(gt_dir),
                     "--alignment-metadata", str(transform_path), "--output", str(manual_gif),
                     "--view-step-degrees", "10", "--hold-ms", "660", "--tick-step-m", "0.2",
@@ -187,7 +187,7 @@ def main() -> None:
                 env,
             )
             render_args = [
-                python, "scripts/eval/render_rotating_gt_overlay.py",
+                python, "scripts/eval/visualization/render_rotating_gt_overlay.py",
                 "--pred-dir", str(pred_dir), "--gt-dir", str(gt_dir),
                 "--alignment-metadata", str(icp_metrics),
                 "--view-step-degrees", "10", "--hold-ms", "660", "--tick-step-m", "0.2",

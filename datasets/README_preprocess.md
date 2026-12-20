@@ -507,7 +507,7 @@ micromamba run -n com4d python datasets/synthetic/physics/run_physics_pipeline.p
   --blender-bin "$BLENDER" --device CPU --resolution 512 --samples 64
 ```
 
-Then prepare inference input with `scripts/eval/prepare_physics_inference_input.py` and run `scripts/eval/run_physics_statistical_eval.py`. Use `--render-animations --force-diagnostic-gifs` to write `animation.gif`, `animation_diagnostic.gif`, and `animation_gt_overlay.gif` under `outputs/evaluation/.../predictions`.
+Then prepare inference input with `scripts/eval/physics/prepare_physics_inference_input.py` and run `scripts/eval/physics/run_physics_statistical_eval.py`. Use `--render-animations --force-diagnostic-gifs` to write `animation.gif`, `animation_diagnostic.gif`, and `animation_gt_overlay.gif` under `outputs/evaluation/.../predictions`.
 
 ### Adding Interaction And Support Scenarios
 

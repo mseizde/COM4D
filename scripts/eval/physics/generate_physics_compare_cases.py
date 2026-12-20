@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 PROJECT_ROOT = REPO_ROOT.parent
 PHYSICS_DIR = REPO_ROOT / "datasets" / "synthetic" / "physics"
 RUN_ONE = REPO_ROOT / "datasets" / "synthetic" / "physics" / "run_physics_pipeline.py"

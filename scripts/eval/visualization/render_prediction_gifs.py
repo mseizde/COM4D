@@ -19,7 +19,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 import trimesh
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
@@ -29,7 +29,7 @@ from src.utils.render_utils import (
     load_pred_to_gt_transform,
     render_sequence_fixed_camera,
 )
-from scripts.eval.render_generic_gt_overlay import edge_tube_mesh
+from scripts.eval.visualization.render_generic_gt_overlay import edge_tube_mesh
 from src.utils.metric_utils import scene_to_single_mesh
 
 

@@ -15,10 +15,10 @@ HUMOTO.
 | Original COM4D training | `src/train_com4d.py`, `sh/train.sh` | `configs/sdemb/`, `src/datasets/`, `src/models/`, `src/pipelines/` |
 | Thesis interaction training | `sh/train_thesis_variant.sh`, `configs/test/mf8_mp8_nt512.yaml` | `src/train_com4d.py`, `src/utils/inference_matrix_training.py`, `src/utils/gradient_interference.py`, `src/utils/training_routes.py` |
 | Synthetic physics data | `sh/preprocess_synthetic_physics.sh` | all four procedural collections plus Kubric/GSO generation, preprocessing, and border filtering under `datasets/synthetic/physics/` |
-| HUMOTO / animation preparation | `datasets/preprocess/humoto_json.py`, `render_humoto_visible_masks.py`, `split_deformingthings_manifest.py` | `datasets/README_preprocess.md`, `datasets/synthetic/physics/README.md` |
+| HUMOTO / animation preparation | `datasets/preprocess/humoto_json.py`, `datasets/preprocess/render_humoto_visible_masks.py`, `datasets/preprocess/split_deformingthings_manifest.py` | `datasets/README_preprocess.md`, `datasets/synthetic/physics/README.md` |
 | Video inference | `src/inference_com4d.py`, `sh/infer.sh`, `sh/process_video.sh` | `infer.json`, `scripts/inference/` |
-| Main thesis evaluation | `sh/evaluate_thesis.sh` | physics, DeformingThings4D, BEHAVE, and 3D-FRONT evaluators under `scripts/eval/` |
-| Latent precomputation experiment | `scripts/preprocess/precompute_physics_latents.py` | standalone utility for the Appendix D benchmark; the reported main training runs did not use it |
+| Main thesis evaluation | `sh/evaluate_thesis.sh` | shared metrics in `scripts/eval/`, physics tools in `scripts/eval/physics/`, interaction tools in `scripts/eval/human_interaction/`, and renderers in `scripts/eval/visualization/` |
+| Latent precomputation experiment | `datasets/preprocess/precompute_physics_latents.py` | standalone utility for the Appendix D benchmark; the reported main training runs did not use it |
 | SAM3D initialization study | `sh/infer_sam3d_first_frame.sh` | five focused helpers under `scripts/inference/sam3d_init/` |
 | Supplementary analyses | `scripts/eval/` and `scripts/inference/` | sample manifests and alignment examples alongside the scripts |
 
@@ -38,7 +38,7 @@ HUMOTO requires a separate licensed/downloaded copy and its own preprocessing.
 
 The thesis used 675 simulated rigid-body sequences (32,018 retained frames)
 and 637 HUMOTO training sequences after filtering. The checked-in sample lists
-under `scripts/eval/` define the selected physics evaluation subsets. Training
+under `scripts/eval/physics/` define the selected physics evaluation subsets. Training
 manifests under `dataset_json/` are intentionally local and must be generated
 or configured for the data available to you.
 
@@ -124,7 +124,7 @@ The default stages are `physics,extended,3dfront`. Select a subset with
 `physics-completion` (the larger physics manifest plus failure-rate report),
 `behave-human-yaw`, `saved-fit-metrics`, and `explosion-audit`; `--stages all`
 selects every stage. The shell orchestration for these stages is consolidated in
-`sh/evaluate_thesis.sh`; the Python evaluators remain under `scripts/eval/`.
+`sh/evaluate_thesis.sh`; the Python evaluators are grouped under `scripts/eval/`.
 
 Repeat the command with a different checkpoint tag/path to evaluate another
 model. `--local-gpu-ids` overrides the process-local GPU mapping, and
