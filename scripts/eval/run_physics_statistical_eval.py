@@ -1025,8 +1025,6 @@ def run_inference(
         args.device,
         "--dtype",
         args.dtype,
-        "--no-render_predicted_room",
-        "--no-room_augment_animations",
     ]
     if args.scene_mix_cutoff is not None:
         cmd.extend(["--scene_mix_cutoff", args.scene_mix_cutoff])

@@ -28,7 +28,6 @@ from src.pipelines.pipeline_partcrafter import (
 )
 from src.utils.data_utils import get_colored_mesh_composition
 from src.utils.render_utils import (
-    compute_global_center_and_radius,
     export_renderings,
     load_camera_metadata,
     load_pred_to_gt_transform,
@@ -246,161 +245,6 @@ def _load_as_scene(mesh_or_scene) -> trimesh.Scene:
     return trimesh.Scene(mesh_or_scene)
 
 
-def _scene_bounds_from_meshes(meshes: List) -> Optional[np.ndarray]:
-    scenes = [_load_as_scene(mesh) for mesh in meshes if mesh is not None]
-    bounds = []
-    for scene in scenes:
-        raw = np.asarray(scene.bounds, dtype=np.float64)
-        if raw.shape == (2, 3) and np.isfinite(raw).all():
-            bounds.append(raw)
-    if not bounds:
-        return None
-    mins = np.stack([b[0] for b in bounds], axis=0).min(axis=0)
-    maxs = np.stack([b[1] for b in bounds], axis=0).max(axis=0)
-    return np.stack([mins, maxs], axis=0)
-
-
-def _set_mesh_rgba(mesh: trimesh.Trimesh, rgba: tuple[int, int, int, int]) -> trimesh.Trimesh:
-    mesh = mesh.copy()
-    color = np.asarray(rgba, dtype=np.uint8)
-    mesh.visual = trimesh.visual.ColorVisuals(
-        mesh=mesh,
-        vertex_colors=np.tile(color, (len(mesh.vertices), 1)),
-        face_colors=np.tile(color, (len(mesh.faces), 1)),
-    )
-    return mesh
-
-
-def _make_box_room_shell(
-    center: np.ndarray,
-    extent: np.ndarray,
-    presence: np.ndarray,
-    alpha: float,
-    wall_thickness: float = 0.025,
-) -> trimesh.Scene:
-    alpha_i = int(round(np.clip(alpha, 0.0, 1.0) * 255))
-    center = np.asarray(center, dtype=np.float64)
-    extent = np.maximum(np.asarray(extent, dtype=np.float64), 1e-4)
-    half = extent * 0.5
-    min_corner = center - half
-    max_corner = center + half
-    thickness = max(float(wall_thickness), 1e-4)
-
-    scene = trimesh.Scene()
-
-    def add_box(name: str, box_center: list[float], box_extents: list[float], rgba: tuple[int, int, int, int]) -> None:
-        mesh = trimesh.creation.box(extents=np.maximum(np.asarray(box_extents, dtype=np.float64), 1e-4))
-        mesh.apply_translation(np.asarray(box_center, dtype=np.float64))
-        scene.add_geometry(_set_mesh_rgba(mesh, rgba), geom_name=name)
-
-    x_size, y_size, z_size = extent.tolist()
-    floor_y = float(min_corner[1])
-    ceil_y = float(max_corner[1])
-    mid_y = float(center[1])
-
-    if presence[0]:
-        add_box(
-            "pred_room_floor",
-            [center[0], floor_y - thickness * 0.5, center[2]],
-            [x_size, thickness, z_size],
-            (80, 190, 130, alpha_i),
-        )
-    if presence[1]:
-        add_box(
-            "pred_room_ceiling",
-            [center[0], ceil_y + thickness * 0.5, center[2]],
-            [x_size, thickness, z_size],
-            (230, 190, 80, alpha_i),
-        )
-
-    wall_rgba = (80, 145, 230, alpha_i)
-    if presence[2]:
-        add_box("pred_room_front_wall", [center[0], mid_y, min_corner[2] - thickness * 0.5], [x_size, y_size, thickness], wall_rgba)
-    if presence[3]:
-        add_box("pred_room_back_wall", [center[0], mid_y, max_corner[2] + thickness * 0.5], [x_size, y_size, thickness], wall_rgba)
-    if presence[4]:
-        add_box("pred_room_left_wall", [min_corner[0] - thickness * 0.5, mid_y, center[2]], [thickness, y_size, z_size], wall_rgba)
-    if presence[5]:
-        add_box("pred_room_right_wall", [max_corner[0] + thickness * 0.5, mid_y, center[2]], [thickness, y_size, z_size], wall_rgba)
-
-    return scene
-
-
-def _add_scene_geometries(target: trimesh.Scene, source: trimesh.Scene, prefix: str) -> None:
-    for idx, geom in enumerate(source.dump(concatenate=False)):
-        if isinstance(geom, trimesh.Trimesh) and len(geom.vertices) > 0:
-            target.add_geometry(geom, geom_name=f"{prefix}_{idx:03d}")
-
-
-def _combine_with_room_shell(base_meshes: List, room_shell: trimesh.Scene) -> trimesh.Scene:
-    combined = trimesh.Scene()
-    for idx, mesh in enumerate(base_meshes):
-        if mesh is None:
-            continue
-        _add_scene_geometries(combined, _load_as_scene(mesh), prefix=f"generated_{idx:03d}")
-    _add_scene_geometries(combined, room_shell, prefix="predicted_room")
-    return combined
-
-
-def _render_room_scene_gif(scene: trimesh.Scene, path: Path, args: argparse.Namespace) -> None:
-    frames = render_views_around_mesh(
-        scene,
-        num_views=int(args.predicted_room_num_views),
-        radius=float(args.predicted_room_camera_radius),
-        image_size=(int(args.render_size), int(args.render_size)),
-        light_intensity=5.0,
-        bg_color=(255, 255, 255, 255),
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    export_renderings(frames, str(path), fps=int(args.animation_fps))
-
-
-def _render_room_animation_gif(scenes: List[trimesh.Scene], path: Path, args: argparse.Namespace) -> None:
-    if not scenes:
-        return
-    frames = render_sequence_fixed_camera(
-        scenes,
-        image_size=(int(args.render_size), int(args.render_size)),
-        light_intensity=5.0,
-        return_type="pil",
-        **_gt_camera_render_overrides(args),
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    export_renderings(frames, str(path), fps=int(args.animation_fps))
-
-
-def _to_pil_rgb(image) -> Image.Image:
-    if isinstance(image, Image.Image):
-        return image.convert("RGB")
-    if isinstance(image, torch.Tensor):
-        tensor = image.detach().cpu()
-        if tensor.ndim == 4:
-            tensor = tensor[0]
-        if tensor.ndim == 3:
-            if tensor.shape[0] == 1:
-                tensor = tensor.repeat(3, 1, 1)
-            array = (
-                tensor.float()
-                .clamp(0, 1)
-                .mul(255)
-                .round()
-                .to(torch.uint8)
-                .permute(1, 2, 0)
-                .numpy()
-            )
-            return Image.fromarray(array).convert("RGB")
-    if isinstance(image, np.ndarray):
-        array = image
-        if array.ndim == 2:
-            array = np.repeat(array[..., None], 3, axis=2)
-        if array.dtype != np.uint8:
-            array = (np.clip(array, 0.0, 1.0) * 255.0).round().astype(np.uint8)
-        if array.shape[-1] == 4:
-            array = array[..., :3]
-        return Image.fromarray(array).convert("RGB")
-    raise TypeError(f"Unsupported image type for conversion: {type(image)!r}")
-
-
 def _gt_camera_render_overrides(args: argparse.Namespace) -> dict:
     camera_path = getattr(args, "camera_metadata", None)
     alignment_path = getattr(args, "alignment_metadata", None)
@@ -418,127 +262,6 @@ def _gt_camera_render_overrides(args: argparse.Namespace) -> dict:
         "camera_metadata": load_camera_metadata(camera_path),
         "pred_to_gt_transform": load_pred_to_gt_transform(alignment_path),
     }
-
-
-def _compose_side_by_side(left: Image.Image, right: Image.Image, target_size: tuple[int, int]) -> Image.Image:
-    if left.size != target_size:
-        left = left.resize(target_size, Image.LANCZOS)
-    if right.size != target_size:
-        right = right.resize(target_size, Image.LANCZOS)
-    canvas = Image.new("RGB", (target_size[0] * 2, target_size[1]), (255, 255, 255))
-    canvas.paste(left, (0, 0))
-    canvas.paste(right, (target_size[0], 0))
-    return canvas
-
-
-def _render_room_augmented_animations(
-    scenes: List[trimesh.Scene],
-    gt_frames: List[Image.Image],
-    export_dir: Path,
-    args: argparse.Namespace,
-) -> None:
-    if not scenes:
-        return
-    target_size = (int(args.render_size), int(args.render_size))
-    render_kwargs = {
-        "image_size": target_size,
-        "light_intensity": 5.0,
-        "return_type": "pil",
-        "bg_color": (255, 255, 255, 255),
-        **_gt_camera_render_overrides(args),
-    }
-    reference_dir = getattr(args, "room_camera_reference_dir", None)
-    if reference_dir is not None:
-        reference_dir = Path(reference_dir).expanduser().resolve()
-        reference_paths = sorted((reference_dir / "dynamic").glob("dynamic_scene_frame_*.glb"))
-        if not reference_paths:
-            raise FileNotFoundError(
-                f"No dynamic_scene_frame_*.glb files found for room camera reference: {reference_dir}"
-            )
-        reference_scenes = [trimesh.load(path, force="scene", process=False) for path in reference_paths]
-        reference_center, reference_radius = compute_global_center_and_radius(reference_scenes)
-        render_kwargs["camera_center_override"] = reference_center
-        # Match the standard fixed-camera renderer's default fit_scale=2.
-        render_kwargs["camera_distance_override"] = 2.0 * reference_radius
-        print(
-            "Room animation camera matched to "
-            f"{reference_dir}: center={reference_center.tolist()}, distance={2.0 * reference_radius:.6g}"
-        )
-    scene_frames = render_sequence_fixed_camera(scenes, **render_kwargs)
-    scene_images = [_to_pil_rgb(frame).resize(target_size, Image.LANCZOS) for frame in scene_frames]
-
-    scene_output_frames: List[Image.Image] = list(scene_images)
-    comparison_frames: List[Image.Image] = []
-    last_gt: Optional[Image.Image] = None
-
-    for idx, scene_img in enumerate(scene_images):
-        if idx < len(gt_frames):
-            last_gt = _to_pil_rgb(gt_frames[idx]).resize(target_size, Image.LANCZOS)
-        if last_gt is None:
-            last_gt = scene_img
-        comparison_frames.append(_compose_side_by_side(last_gt, scene_img, target_size))
-
-        if (
-            not args.camera_metadata
-            and args.insert_rotation_every
-            and args.insert_rotation_every > 0
-            and (idx + 1) % int(args.insert_rotation_every) == 0
-        ):
-            rotation_frames = render_views_around_mesh(
-                scenes[idx],
-                num_views=int(args.predicted_room_num_views),
-                radius=float(args.predicted_room_camera_radius),
-                image_size=target_size,
-                light_intensity=5.0,
-                bg_color=(255, 255, 255, 255),
-            )
-            for rot_frame in rotation_frames:
-                rot_img = _to_pil_rgb(rot_frame).resize(target_size, Image.LANCZOS)
-                scene_output_frames.append(rot_img)
-                comparison_frames.append(_compose_side_by_side(last_gt, rot_img, target_size))
-
-    export_renderings(scene_output_frames, str(export_dir / "animation_scene.gif"), fps=int(args.animation_fps))
-    export_renderings(comparison_frames, str(export_dir / "animation.gif"), fps=int(args.animation_fps))
-
-
-def _predict_room_shell(
-    scene_meshes: List,
-    args: argparse.Namespace,
-) -> Optional[tuple[trimesh.Scene, dict]]:
-    bounds = _scene_bounds_from_meshes(scene_meshes)
-    if bounds is None:
-        return None
-    object_center = 0.5 * (bounds[0] + bounds[1])
-    object_extent = np.maximum(bounds[1] - bounds[0], 1e-4)
-
-    room_center = object_center.copy()
-    room_extent = np.maximum(object_extent * float(args.room_bounds_scale), np.asarray(args.room_min_extent, dtype=np.float64))
-    presence = np.ones(6, dtype=bool)
-
-    room_shell = _make_box_room_shell(
-        center=room_center,
-        extent=room_extent,
-        presence=presence,
-        alpha=float(args.room_alpha),
-        wall_thickness=float(args.room_wall_thickness),
-    )
-    metadata = {
-        "source": "generated_bounds",
-        "room_center": room_center.tolist(),
-        "room_extent": room_extent.tolist(),
-        "shell_presence": {
-            "floor": bool(presence[0]),
-            "ceiling": bool(presence[1]),
-            "front_wall": bool(presence[2]),
-            "back_wall": bool(presence[3]),
-            "left_wall": bool(presence[4]),
-            "right_wall": bool(presence[5]),
-        },
-        "object_bounds": bounds.tolist(),
-        "warning": "Procedural room shell estimated from reconstructed object bounds.",
-    }
-    return room_shell, metadata
-
 
 
 def _render_gt_diagnostic_gifs(export_dir: Path, args: argparse.Namespace) -> None:
@@ -971,50 +694,6 @@ def main():
         default=10,
         help="Maximum number of frames to keep in memory for dynamic objects",
     )
-    parser.add_argument(
-        "--render_predicted_room",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Export a semi-transparent room shell estimated from reconstructed object bounds.",
-    )
-    parser.add_argument(
-        "--render_predicted_room_gifs",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Also render extra predicted_room/*.gif previews. The main room-augmented outputs are animation.gif and animation_scene.gif.",
-    )
-    parser.add_argument(
-        "--room_augment_animations",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Regenerate top-level animation.gif and animation_scene.gif with the predicted room shell included.",
-    )
-    parser.add_argument("--predicted_room_num_views", type=int, default=36, help="Number of views for predicted-room rotating GIFs.")
-    parser.add_argument("--predicted_room_camera_radius", type=float, default=4.0, help="Camera radius for predicted-room rotating GIFs.")
-    parser.add_argument(
-        "--room-camera-reference-dir",
-        type=Path,
-        default=None,
-        help=(
-            "Prediction export directory whose dynamic/dynamic_scene_frame_*.glb bounds define "
-            "the camera center and distance for room-augmented top-level animations."
-        ),
-    )
-    parser.add_argument("--room_alpha", type=float, default=0.18, help="Predicted room shell alpha in [0, 1].")
-    parser.add_argument("--room_wall_thickness", type=float, default=0.025, help="Procedural wall/floor/ceiling thickness.")
-    parser.add_argument(
-        "--room_bounds_scale",
-        type=float,
-        default=1.6,
-        help="Scale the procedural room shell around reconstructed object bounds.",
-    )
-    parser.add_argument(
-        "--room_min_extent",
-        type=float,
-        nargs=3,
-        default=[2.0, 2.4, 2.0],
-        help="Minimum [x y z] extent of the procedural room shell.",
-    )
     config_args, remaining = parser.parse_known_args()
 
     seed_all(31)
@@ -1080,19 +759,10 @@ def main():
             "image_size": "image_size",
             "mesh_dense_depth": "mesh_dense_depth",
             "mesh_hierarchical_depth": "mesh_hierarchical_depth",
-            "render_predicted_room": "render_predicted_room",
-            "render_predicted_room_gifs": "render_predicted_room_gifs",
-            "room_augment_animations": "room_augment_animations",
-            "predicted_room_num_views": "predicted_room_num_views",
-            "predicted_room_camera_radius": "predicted_room_camera_radius",
             "gt_diagnostic_gifs": "gt_diagnostic_gifs",
             "gt_orbit_frames": "gt_orbit_frames",
             "gt_prediction_overlay_alpha": "gt_prediction_overlay_alpha",
             "gt_geometry_root": "gt_geometry_root",
-            "room_alpha": "room_alpha",
-            "room_wall_thickness": "room_wall_thickness",
-            "room_bounds_scale": "room_bounds_scale",
-            "room_min_extent": "room_min_extent",
         }
 
         for key, arg_name in key_map.items():
@@ -1108,8 +778,6 @@ def main():
         parser.error("--frame_stride must be a positive integer")
     if args.image_size <= 0:
         parser.error("--image_size must be a positive integer")
-    if not 0.0 <= args.room_alpha <= 1.0:
-        parser.error("--room_alpha must be in [0, 1]")
     if args.gt_orbit_frames <= 0:
         parser.error("--gt-orbit-frames must be positive")
     if (args.gt_initial_dynamic_surface is None) != (args.gt_initial_dynamic_part_groups is None):
@@ -1411,7 +1079,7 @@ def main():
         animation_path = str(export_dir / "animation.gif")
     use_gt_latent_gif_preview = bool(
         use_decoded_condition_meshes
-        and (args.animation or args.room_augment_animations or args.render_predicted_room_gifs)
+        and args.animation
         and (gt_initial_dynamic_latents is not None or gt_static_context_latents is not None)
     )
     # Defer GIF rendering so the scene preview uses the same decoded conditioning
@@ -1647,8 +1315,8 @@ def main():
                 if first_preview_scene is not None:
                     rotating_frames = render_views_around_mesh(
                         first_preview_scene,
-                        num_views=int(args.predicted_room_num_views),
-                        radius=float(args.predicted_room_camera_radius),
+                        num_views=36,
+                        radius=4.0,
                         image_size=(int(args.render_size), int(args.render_size)),
                         light_intensity=5.0,
                         bg_color=(255, 255, 255, 255),
@@ -1661,73 +1329,6 @@ def main():
                     print(f"Wrote latent-decoded rotating preview to {export_dir / 'placement_rotating_view.gif'}")
             except Exception as exc:
                 print(f"Warning: failed to render latent-decoded rotating preview: {exc}")
-
-    if args.render_predicted_room:
-        preview_scene_meshes = [mesh for mesh in gif_preview_scene_meshes if mesh is not None]
-        room_source_meshes = preview_scene_meshes or scene_static_meshes or scene_meshes
-        room_result = _predict_room_shell(room_source_meshes, args)
-        if room_result is None:
-            print("Warning: could not export predicted room shell because generated scene bounds were unavailable.")
-        else:
-            room_shell, room_metadata = room_result
-            room_dir = export_dir / "predicted_room"
-            room_dir.mkdir(exist_ok=True)
-            room_shell.export(room_dir / "room_shell.glb")
-            with open(room_dir / "room_layout.json", "w") as f:
-                json.dump(room_metadata, f, indent=2)
-            print(f"Wrote predicted room shell to {room_dir / 'room_shell.glb'}")
-
-            room_shell_for_render = room_shell
-            room_static_for_render = None
-            room_scene_for_render = None
-            try:
-                if scene_meshes:
-                    scene_with_room = _combine_with_room_shell(scene_meshes, room_shell)
-                    scene_with_room.export(scene_dir / "scene_all_with_room.glb")
-                    room_scene_for_render = scene_with_room
-                if scene_static_meshes:
-                    static_with_room = _combine_with_room_shell(scene_static_meshes, room_shell)
-                    static_with_room.export(scene_dir / "scene_with_room.glb")
-                    room_static_for_render = static_with_room
-            except Exception as exc:
-                print(f"Warning: failed to export scene with predicted room shell: {exc}")
-
-            room_dynamic_dir = dynamic_dir / "with_predicted_room"
-            room_dynamic_dir.mkdir(exist_ok=True)
-            room_dynamic_scenes_for_render: List[trimesh.Scene] = []
-            for frame_idx, frame_mesh_exports in dynamic_frame_mesh_exports.items():
-                try:
-                    combined_input = gif_preview_frame_mesh_exports.get(frame_idx)
-                    if combined_input is None:
-                        combined_input = (scene_static_meshes + frame_mesh_exports) if scene_static_meshes else frame_mesh_exports
-                    frame_with_room = _combine_with_room_shell(combined_input, room_shell)
-                    frame_with_room.export(room_dynamic_dir / f"dynamic_scene_frame_{frame_idx:03d}.glb")
-                    room_dynamic_scenes_for_render.append(frame_with_room)
-                except Exception as exc:
-                    print(f"Warning: failed to export dynamic frame {frame_idx} with predicted room shell: {exc}")
-
-            if args.render_predicted_room_gifs:
-                try:
-                    _render_room_scene_gif(room_shell_for_render, room_dir / "room_shell.gif", args)
-                    if room_scene_for_render is not None:
-                        _render_room_scene_gif(room_scene_for_render, room_dir / "scene_all_with_room.gif", args)
-                    elif room_static_for_render is not None:
-                        _render_room_scene_gif(room_static_for_render, room_dir / "scene_with_room.gif", args)
-                    if room_dynamic_scenes_for_render:
-                        _render_room_animation_gif(room_dynamic_scenes_for_render, room_dir / "dynamic_with_room.gif", args)
-                    print(f"Wrote predicted room renders to {room_dir}")
-                except Exception as exc:
-                    print(f"Warning: failed to render predicted room GIFs: {exc}")
-
-            if args.room_augment_animations:
-                try:
-                    animation_scenes = room_dynamic_scenes_for_render
-                    if not animation_scenes:
-                        animation_scenes = [room_scene_for_render or room_static_for_render or room_shell_for_render]
-                    _render_room_augmented_animations(animation_scenes, frames_for_pipeline, export_dir, args)
-                    print(f"Wrote room-augmented animation GIFs to {export_dir / 'animation.gif'} and {export_dir / 'animation_scene.gif'}")
-                except Exception as exc:
-                    print(f"Warning: failed to render room-augmented animation GIFs: {exc}")
 
     try:
         _render_gt_diagnostic_gifs(export_dir, args)

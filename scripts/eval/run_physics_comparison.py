@@ -279,8 +279,6 @@ def run_inference(args: argparse.Namespace, tag: str, transformer: Path, input_d
             args.device,
             "--dtype",
             args.dtype,
-            "--no-render_predicted_room",
-            "--no-room_augment_animations",
         ],
         dry_run=args.dry_run,
     )

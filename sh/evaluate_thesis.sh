@@ -583,8 +583,7 @@ run_deformingthings_sample() {
     --first_frame_index 0 --frames_start_idx 0 --frames_end_idx "$frame_count" --frame_stride 1 \
     --scene_num_parts 0 --dynamic_num_parts 1 \
     --dynamic_ar_block_size 4 --dynamic_max_memory_frames 8 --dynamic_mix_cutoff 10 \
-    --object_only_condition --image_size 518 --device cuda --dtype float16 \
-    --no-render_predicted_room --no-room_augment_animations
+    --object_only_condition --image_size 518 --device cuda --dtype float16
 }
 
 deformingthings_prediction_complete() {

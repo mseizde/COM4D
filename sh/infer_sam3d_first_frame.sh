@@ -159,7 +159,7 @@ run_checkpoint() {
     --scene_guidance 7 --dynamic_guidance 7 --dynamic_ar_block_size 4 \
     --dynamic_max_memory_frames 8 --image_size 518 --object_only_condition \
     --device cuda --dtype float16 --seed 0 \
-    --no-render_predicted_room --no-room_augment_animations \
+     \
     --base_weights_dir "$BASE" --transformer_dir "$transformer" \
     --output_dir "$OUT_SAMPLE" --tag "$tag" --no-timestamp-output \
     --initial-dynamic-latents "$COND/sam3d_initial_dynamic_latents.npy" \
