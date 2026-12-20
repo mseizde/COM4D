@@ -376,44 +376,44 @@ micromamba run -n com4d python datasets/synthetic/physics/preprocess_physics_out
 
 This writes normalized frame GLBs, `points.npy`, copied RGB frames, mask paths, visibility fields, object poses, and a training manifest. The generated cuboid objects are named `rigid_0`. With `--include-static-parts`, all non-dynamic render objects are included after dynamic parts, so support names such as `table`, `ramp`, `wall`, `occluder_box`, and `floor` can be supervised when present in metadata.
 
-### Convert Physics To The Training Coordinate System
+### Physics Coordinate Convention
 
-The simulator is +Z-up. Materialize each finished manifest in +Y-up before
-training:
+The physics simulator stores geometry and motion as +Z-up. The thesis training
+manifests use +Y-up. The coordinate-migration utility used to materialize those
+training manifests is not included in this release, so the raw output from the
+launcher below must not be passed directly to training without applying the
+same +Z-up to +Y-up transform to geometry, normals, poses, velocities, and
+camera/world vectors. RGB images and masks do not need a pixel-space change.
+The GSO basis conversion also does not correct assets whose canonical mesh was
+already semantically misoriented.
 
-```sh
-python scripts/migrate_physics_zup_to_yup.py \
-  --input-manifest dataset_json/<physics-source>.json \
-  --output-manifest dataset_json/<physics-source>_yup.json \
-  --output-root /mnt/mocap_b/work/com4d/datasets/processed/physics/<physics-source>_yup
-```
+### Complete Synthetic Physics Training Data
 
-The migration writes converted frame and canonical point clouds under
-`--output-root`, and converts normals, translations, XYZW object-to-world
-quaternions, linear/angular velocities, and embedded camera/world vectors in
-the new manifest. RGB and masks are reused because their pixels do not change.
-The original simulator metadata remains a +Z-up provenance link.
-
-Use the same procedure for procedural and GSO physics manifests. For GSO this
-fixes the global basis only; it does not repair an asset that was already
-sideways or semantically misoriented in its source mesh.
-
-### GSO Physics
-
-The checked-in wrapper generates, preprocesses, and border-cleans the focused
-Kubric/GSO source. Its storage locations can be set with `PHYSICS_DATA_ROOT`,
-`PHYSICS_MANIFEST`, `PHYSICS_CLEAN_REPORT`, and `PHYSICS_BACKUP_DIR`; set
-`KUBRIC_ROOT` and `BLENDER_BIN` for your local installations. Then run it and
-convert its output manifest to +Y-up with the command above:
+The thesis training mixture uses four procedural interaction collections and
+one Kubric/GSO collection. Run the shared launcher to generate and preprocess
+all five collections, including sequence normalization, object parts, RGB and
+mask copying, and border-frame filtering:
 
 ```sh
-bash sh/regenerate_gso_focused_v2.sh
-
-python scripts/migrate_physics_zup_to_yup.py \
-  --input-manifest dataset_json/physics_kubric_gso_300_v2_focused_masks_clean.json \
-  --output-manifest dataset_json/physics_kubric_gso_300_v2_focused_masks_clean_yup.json \
-  --output-root /path/to/processed_kubric_gso_300_v2_focused_yup
+bash sh/preprocess_synthetic_physics.sh
 ```
+
+Set `RUN_PROCEDURAL=0` or `RUN_GSO=0` to run one family only. The default
+counts are 100 ball interactions, 75 cuboid interactions, 100 support
+interactions, 100 partial-visibility interactions, and 300 Kubric/GSO
+sequences. `PHYSICS_DATA_ROOT`, `PHYSICS_JSON_ROOT`, `BLENDER_BIN`,
+`KUBRIC_ROOT`, `PROCEDURAL_WORKERS`, `PREPROCESS_WORKERS`, `RESOLUTION`, and
+`BLENDER_SAMPLES` control locations and runtime settings. Collection-specific
+counts and scenario lists can be overridden with `BALL_SAMPLES`,
+`BALL_SCENARIOS`, `CUBOID_SAMPLES`, `CUBOID_SCENARIOS`, `SUPPORT_SAMPLES`,
+`SUPPORT_SCENARIOS`, `OCCLUDED_SAMPLES`, and `OCCLUDED_SCENARIOS`.
+
+The launcher resumes existing procedural outputs by default; set
+`SKIP_EXISTING=0` to regenerate them. It does not delete previous data. The
+Kubric/GSO branch uses the focused camera and asset filtering configuration
+used by the thesis data collection. These simulators store physics coordinates
+as +Z-up; convert the manifests and geometry to the training +Y-up convention
+before using them for training. The coordinate-conversion limitation is described above.
 
 Audit only the GSO assets actually referenced by a processed training root:
 

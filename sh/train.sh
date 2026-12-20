@@ -29,12 +29,6 @@ micromamba activate com4d
 NUM_MACHINES=1
 MACHINE_RANK=0
 OUT_DIR=${OUT_DIR:-$REPO_ROOT/outputs/ckpts}
-ENABLE_DATASET_CACHE=${ENABLE_DATASET_CACHE:-0}
-DATASET_CACHE_ROOT=${DATASET_CACHE_ROOT:-$REPO_ROOT/outputs/dataset_cache}
-DATASET_SOURCE_ROOT=${DATASET_SOURCE_ROOT:-$REPO_ROOT/datasets}
-DATASET_CACHE_PREFETCH_WINDOW=${DATASET_CACHE_PREFETCH_WINDOW:-16}
-DATASET_CACHE_PREFETCH_WORKERS=${DATASET_CACHE_PREFETCH_WORKERS:-2}
-DATASET_CACHE_MAX_GB=${DATASET_CACHE_MAX_GB:-300}
 NUM_WORKERS=${NUM_WORKERS:-0}
 PREFETCH_FACTOR=${PREFETCH_FACTOR:-2}
 PERSISTENT_WORKERS=${PERSISTENT_WORKERS:-0}
@@ -82,10 +76,6 @@ if [ -z "$BATCH_SIZE_PER_GPU" ]; then
 fi
 
 mkdir -p "$OUT_DIR"
-if [ "$ENABLE_DATASET_CACHE" = "1" ]; then
-    mkdir -p "$DATASET_CACHE_ROOT"
-fi
-
 # Supply WANDB_API_KEY in the environment when authenticated W&B logging is wanted.
 # Never store a W&B credential in this launcher.
 export CUDA_VISIBLE_DEVICES
@@ -149,12 +139,6 @@ echo "Using pretrained_model_path=$pretrained_model_path, pretrained_model_ckpt=
 echo "Using NCCL_P2P_DISABLE=$NCCL_P2P_DISABLE"
 echo "Using PYTORCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF"
 echo "Using OPENCV_IO_ENABLE_OPENEXR=$OPENCV_IO_ENABLE_OPENEXR"
-echo "Using ENABLE_DATASET_CACHE=$ENABLE_DATASET_CACHE"
-echo "Using DATASET_SOURCE_ROOT=$DATASET_SOURCE_ROOT"
-echo "Using DATASET_CACHE_ROOT=$DATASET_CACHE_ROOT"
-echo "Using DATASET_CACHE_PREFETCH_WINDOW=$DATASET_CACHE_PREFETCH_WINDOW"
-echo "Using DATASET_CACHE_PREFETCH_WORKERS=$DATASET_CACHE_PREFETCH_WORKERS"
-echo "Using DATASET_CACHE_MAX_GB=$DATASET_CACHE_MAX_GB"
 echo "Using NUM_WORKERS=$NUM_WORKERS"
 echo "Using PREFETCH_FACTOR=$PREFETCH_FACTOR"
 echo "Using PERSISTENT_WORKERS=$PERSISTENT_WORKERS"
@@ -171,17 +155,6 @@ if [ "$PIN_MEMORY" = "1" ]; then
     pin_memory_args=(--pin_memory)
 fi
 
-dataset_cache_args=()
-if [ "$ENABLE_DATASET_CACHE" = "1" ]; then
-    dataset_cache_args=(
-        --dataset_source_root "$DATASET_SOURCE_ROOT"
-        --dataset_cache_root "$DATASET_CACHE_ROOT"
-        --dataset_cache_prefetch_window "$DATASET_CACHE_PREFETCH_WINDOW"
-        --dataset_cache_prefetch_workers "$DATASET_CACHE_PREFETCH_WORKERS"
-        --dataset_cache_max_gb "$DATASET_CACHE_MAX_GB"
-    )
-fi
-
 accelerate launch \
     --num_machines $NUM_MACHINES \
     --num_processes $(( $NUM_MACHINES * $NUM_LOCAL_GPUS )) \
@@ -191,7 +164,6 @@ accelerate launch \
         --num_workers $NUM_WORKERS \
         --prefetch_factor $PREFETCH_FACTOR \
         $([ "$PERSISTENT_WORKERS" = "1" ] && echo "--persistent_workers") \
-        "${dataset_cache_args[@]}" \
         --allow_tf32 \
         --config configs/${config_name}.yaml --use_ema \
         --gradient_accumulation_steps $GRADIENT_ACCUMULATION_STEPS \

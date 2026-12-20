@@ -16,7 +16,6 @@ from PIL import Image
 from tqdm import tqdm
 
 from src.utils.data_utils import load_surface, load_surfaces
-from src.datasets.local_cache import prefetch_data_configs, resolve_path
 from src.datasets.packing import pack_configs
 
 
@@ -159,7 +158,7 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
     
     def _get_data_by_config(self, data_config):
         if 'surface_path' in data_config:
-            surface_path = resolve_path(data_config['surface_path'])
+            surface_path = data_config['surface_path']
             surface_data = np.load(surface_path, allow_pickle=True).item()
             # If parts is empty, the object is the only part
             part_surfaces = surface_data['parts'] if len(surface_data['parts']) > 0 else [surface_data['object']]
@@ -169,11 +168,10 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
         else:
             part_surfaces = []
             for surface_path in data_config['surface_paths']:
-                surface_path = resolve_path(surface_path)
                 surface_data = np.load(surface_path, allow_pickle=True).item()
                 part_surfaces.append(load_surface(surface_data, num_pc=self.surface_num_points))
             part_surfaces = torch.stack(part_surfaces, dim=0) # [N, P, 6]
-        image_path = resolve_path(data_config['image_path'])
+        image_path = data_config['image_path']
         image = _load_rgb_image(
             image_path=image_path,
             image_size=self.image_size,
@@ -191,8 +189,6 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
         # Because the number of parts is not fixed.
         # Please see BatchedObjaversePartDataset for batched training.
         data_config = self.data_configs[idx]
-        cache = getattr(self, "configs", {}).get("dataset_cache", {})
-        prefetch_data_configs(self.data_configs, idx + 1, int(cache.get("prefetch_window", 0)))
         data = self._get_data_by_config(data_config)
         return data
         
@@ -238,8 +234,6 @@ class BatchedObjaversePartDataset(ObjaversePartDataset):
         if len(data_config) == 0:
             # placeholder
             return {}
-        cache = getattr(self, "configs", {}).get("dataset_cache", {})
-        prefetch_data_configs(self.data_configs, idx + 1, int(cache.get("prefetch_window", 0)))
         data = self._get_data_by_config(data_config)
         return data
     
@@ -366,7 +360,7 @@ class ObjaversePartDatasetOriginal(torch.utils.data.Dataset):
     
     def _get_data_by_config(self, data_config):
         if 'surface_path' in data_config:
-            surface_path = resolve_path(data_config['surface_path'])
+            surface_path = data_config['surface_path']
             surface_data = np.load(surface_path, allow_pickle=True).item()
             # If parts is empty, the object is the only part
             part_surfaces = surface_data['parts'] if len(surface_data['parts']) > 0 else [surface_data['object']]
@@ -376,11 +370,10 @@ class ObjaversePartDatasetOriginal(torch.utils.data.Dataset):
         else:
             part_surfaces = []
             for surface_path in data_config['surface_paths']:
-                surface_path = resolve_path(surface_path)
                 surface_data = np.load(surface_path, allow_pickle=True).item()
                 part_surfaces.append(load_surface(surface_data, num_pc=self.surface_num_points))
             part_surfaces = torch.stack(part_surfaces, dim=0) # [N, P, 6]
-        image_path = resolve_path(data_config['image_path'])
+        image_path = data_config['image_path']
         image = _load_rgb_image(
             image_path=image_path,
             image_size=self.image_size,
@@ -397,8 +390,6 @@ class ObjaversePartDatasetOriginal(torch.utils.data.Dataset):
         # The dataset can only support batchsize == 1 training. 
         # Because the number of parts is not fixed.
         # Please see BatchedObjaversePartDataset for batched training.
-        cache = getattr(self, "configs", {}).get("dataset_cache", {})
-        prefetch_data_configs(self.data_configs, idx + 1, int(cache.get("prefetch_window", 0)))
         return self._getitem_with_retry(idx)
         
 class BatchedObjaversePartDatasetOriginal(ObjaversePartDatasetOriginal):
@@ -443,8 +434,6 @@ class BatchedObjaversePartDatasetOriginal(ObjaversePartDatasetOriginal):
         if len(data_config) == 0:
             # placeholder
             return {}
-        cache = getattr(self, "configs", {}).get("dataset_cache", {})
-        prefetch_data_configs(self.data_configs, idx + 1, int(cache.get("prefetch_window", 0)))
         return self._getitem_with_retry(idx)
     
     def collate_fn(self, batch):

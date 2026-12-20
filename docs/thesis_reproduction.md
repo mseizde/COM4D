@@ -14,11 +14,11 @@ HUMOTO.
 | --- | --- | --- |
 | Original COM4D training | `src/train_com4d.py`, `sh/train.sh` | `configs/sdemb/`, `src/datasets/`, `src/models/`, `src/pipelines/` |
 | Thesis interaction training | `sh/train_thesis_variant.sh`, `configs/test/mf8_mp8_nt512.yaml` | `src/train_com4d.py`, `src/utils/inference_matrix_training.py`, `src/utils/gradient_interference.py`, `src/utils/training_routes.py` |
-| Synthetic physics data | `datasets/synthetic/physics/generate_physics_dataset.py` and `generate_kubric_gso_physics_dataset.py` | simulation, rendering, camera fitting, and `preprocess_physics_outputs.py` in the same directory |
+| Synthetic physics data | `sh/preprocess_synthetic_physics.sh` | all four procedural collections plus Kubric/GSO generation, preprocessing, and border filtering under `datasets/synthetic/physics/` |
 | HUMOTO / animation preparation | `datasets/preprocess/humoto_json.py`, `render_humoto_visible_masks.py`, `split_deformingthings_manifest.py` | `datasets/README_preprocess.md`, `datasets/synthetic/physics/README.md` |
 | Video inference | `src/inference_com4d.py`, `sh/infer.sh`, `sh/process_video.sh` | `infer.json`, `scripts/inference/` |
 | Main thesis evaluation | `sh/evaluate_thesis.sh` | physics, DeformingThings4D, BEHAVE, and 3D-FRONT evaluators under `scripts/eval/` |
-| Latent cache support | `scripts/precompute_physics_latents.py` | optional training cache flags in `sh/train.sh`; benchmark details in thesis Appendix D |
+| Latent precomputation experiment | `scripts/preprocess/precompute_physics_latents.py` | standalone utility for the Appendix D benchmark; the reported main training runs did not use it |
 | SAM3D initialization study | `sh/infer_sam3d_first_frame.sh` | SAM3D preparation, alignment, and visualization helpers under `scripts/inference/` |
 | Supplementary analyses | `scripts/eval/` and `scripts/inference/` | sample manifests and alignment examples alongside the scripts |
 

@@ -75,7 +75,6 @@ from src.datasets import (
     MultiEpochsDataLoader,
     yield_forever,
 )
-from src.datasets.local_cache import configure_dataset_cache, prefetch_data_configs, resolve_path
 from src.utils.data_utils import get_colored_mesh_composition
 from src.utils.train_utils import (
     MyEMAModel, 
@@ -381,39 +380,6 @@ def main():
         action="store_true",
         help="Keep DataLoader workers alive across epochs. MultiEpochsDataLoader already keeps one iterator alive, but this makes the intent explicit."
     )
-    parser.add_argument(
-        "--dataset_cache_root",
-        type=str,
-        default=None,
-        help="Optional local cache root for dataset files."
-    )
-    parser.add_argument(
-        "--dataset_source_root",
-        type=str,
-        default=os.environ.get(
-            "COM4D_DATASET_SOURCE_ROOT",
-            str(REPO_ROOT.parent / "datasets"),
-        ),
-        help="Dataset source root mirrored under --dataset_cache_root."
-    )
-    parser.add_argument(
-        "--dataset_cache_prefetch_window",
-        type=int,
-        default=16,
-        help="Number of upcoming dataset entries to stage in background per DataLoader worker."
-    )
-    parser.add_argument(
-        "--dataset_cache_prefetch_workers",
-        type=int,
-        default=2,
-        help="Background copy threads per DataLoader worker for local dataset staging."
-    )
-    parser.add_argument(
-        "--dataset_cache_max_gb",
-        type=float,
-        default=300.0,
-        help="Approximate local cache size cap. Set 0 to disable cache eviction."
-    )
 
     parser.add_argument(
         "--use_ema",
@@ -498,23 +464,6 @@ def main():
         args.load_pretrained_model_ckpt = None
     # Parse the config file
     configs = get_configs(args.config, extras)  # change yaml configs by `extras`
-    dataset_cache_enabled = args.dataset_cache_root is not None
-    configure_dataset_cache(
-        args.dataset_source_root,
-        args.dataset_cache_root,
-        enabled=dataset_cache_enabled,
-        prefetch_window=args.dataset_cache_prefetch_window,
-        prefetch_workers=args.dataset_cache_prefetch_workers,
-        max_cache_gb=args.dataset_cache_max_gb,
-    )
-    configs["dataset_cache"] = {
-        "enabled": dataset_cache_enabled,
-        "source_root": args.dataset_source_root,
-        "cache_root": args.dataset_cache_root,
-        "prefetch_window": args.dataset_cache_prefetch_window if dataset_cache_enabled else 0,
-        "prefetch_workers": args.dataset_cache_prefetch_workers,
-        "max_gb": args.dataset_cache_max_gb,
-    }
 
     if isinstance(args.val_guidance_scales, str):
         args.val_guidance_scales = [
@@ -947,20 +896,6 @@ def main():
         loader_kwargs["prefetch_factor"] = args.prefetch_factor
         loader_kwargs["persistent_workers"] = args.persistent_workers
 
-    def prewarm_dataset_cache_streams(streams: list[tuple[str, torch.utils.data.Dataset]]) -> dict[str, int]:
-        if not accelerator.is_main_process or not dataset_cache_enabled or args.dataset_cache_prefetch_window <= 0:
-            return {}
-        entries_per_stream = configs["train"]["batch_size_per_gpu"] + args.dataset_cache_prefetch_window
-        prewarmed: dict[str, int] = {}
-        for name, dataset in streams:
-            data_configs = getattr(dataset, "data_configs", None)
-            if not data_configs:
-                continue
-            count = min(len(data_configs), entries_per_stream)
-            prefetch_data_configs(data_configs, 0, count)
-            prewarmed[name] = count
-        return prewarmed
-
     # Train/Val: 3D
     train_dataset_3d = BatchedObjaversePartDataset3D(
         configs=cfgs_3d,
@@ -1104,15 +1039,6 @@ def main():
         **loader_kwargs,
     )
 
-    cache_prewarm_streams = [
-        ("3d", train_dataset_3d),
-        ("objaverse", objaverse_dataset),
-    ]
-    for spec, dataset in zip(dataset_4d_specs, train_datasets_4d):
-        cache_prewarm_streams.append((f"4d:{Path(spec['path']).stem}", dataset))
-    for spec, dataset in zip(physics_dataset_specs, train_datasets_physics):
-        cache_prewarm_streams.append((f"physics:{Path(spec['path']).stem}", dataset))
-    cache_prewarmed = prewarm_dataset_cache_streams(cache_prewarm_streams)
 
     logger.info(
         f"Loaded 3D [{len(train_dataset_3d)}] train / [{len(val_dataset_3d)}] val; "
@@ -1140,18 +1066,7 @@ def main():
                 for spec, dataset in zip(physics_dataset_specs, train_datasets_physics)
             ]
             logger.info(f"Physics dataset sources: {source_summary}\n")
-        logger.info(
-            f"Dataset cache: enabled={dataset_cache_enabled} "
-            f"source_root={args.dataset_source_root} cache_root={args.dataset_cache_root} "
-            f"prefetch_window={args.dataset_cache_prefetch_window if dataset_cache_enabled else 0} "
-            f"max_gb={args.dataset_cache_max_gb}\n"
-        )
-        if cache_prewarmed:
-            logger.info(
-                "Dataset cache prewarm: "
-                + ", ".join(f"{name}={count}" for name, count in cache_prewarmed.items())
-                + " upcoming entries staged per stream\n"
-            )
+
 
     single_object_reg_prob = float(configs["train"].get("single_object_regularizer_prob", 0.0))
     single_object_configs = [

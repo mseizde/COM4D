@@ -10,7 +10,6 @@ import numpy as np
 from PIL import Image
 
 from src.utils.data_utils import load_surface, load_surfaces
-from src.datasets.local_cache import prefetch_data_configs, resolve_path
 from src.datasets.packing import pack_configs
 
 # --- Robust image loader for WebP/alpha ---
@@ -71,7 +70,7 @@ def _collapse_surface_to_object(surface_data: dict) -> dict:
 
 
 def _count_surface_parts(surface_path: str) -> int:
-    surface_data = np.load(resolve_path(surface_path), allow_pickle=True).item()
+    surface_data = np.load(surface_path, allow_pickle=True).item()
     parts = surface_data.get('parts', None) if isinstance(surface_data, dict) else None
     if isinstance(parts, list) and len(parts) > 0:
         return len(parts)
@@ -385,7 +384,6 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
         return len(self.data_configs)
 
     def _load_latent_cache(self, path: str) -> np.ndarray:
-        path = resolve_path(path)
         cached = self._latent_cache_arrays.get(path)
         if cached is None:
             cached = np.load(path, mmap_mode="r", allow_pickle=False)
@@ -426,8 +424,8 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
             images_full_list = []
             motion_type_list = []
             for local_idx, fr in enumerate(chosen):
-                surface_path = resolve_path(fr['surface_path'])
-                image_path = resolve_path(fr['image_path'])
+                surface_path = fr['surface_path']
+                image_path = fr['image_path']
                 expected_parts = int(
                     data_config.get('num_spatial_parts', self.num_spatial_parts or 1)
                 )
@@ -531,7 +529,7 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
                             f"Object-mask conditioning requires {mask_key} with {repeat_count} entries for {surface_path}"
                         )
                     for mask_path in mask_paths:
-                        mask_image = Image.open(resolve_path(mask_path)).convert("L")
+                        mask_image = Image.open(mask_path).convert("L")
                         if rotation_angle is not None:
                             mask_image = TVF.rotate(mask_image, rotation_angle, fill=0)
                         resized_image = pil_image.resize(self.image_size, Image.Resampling.BILINEAR)
@@ -579,14 +577,14 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
                 out["images_full"] = torch.stack(images_full_list, dim=0)
             return out
         elif 'surface_path' in data_config:
-            surface_path = resolve_path(data_config['surface_path'])
+            surface_path = data_config['surface_path']
             surface_data = np.load(surface_path, allow_pickle=True).item()
             # If parts is empty, the object is the only part
             part_surfaces = surface_data['parts'] if len(surface_data['parts']) > 0 else [surface_data['object']]
             if self.shuffle_parts:
                 random.shuffle(part_surfaces)
             part_surfaces = load_surfaces(part_surfaces, num_pc=self.surface_num_points) # [N, P, 6]
-            image_path = resolve_path(data_config['image_path'])
+            image_path = data_config['image_path']
             # Robustly load WebP/alpha images and resize
             pil_image = Image.open(image_path)
             # Apply optional rotation on the PIL image first (needs RGB mode)
@@ -615,11 +613,10 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
         else:
             part_surfaces = []
             for surface_path in data_config['surface_paths']:
-                surface_path = resolve_path(surface_path)
                 surface_data = np.load(surface_path, allow_pickle=True).item()
                 part_surfaces.append(_extract_single_surface_array(surface_data, self.surface_num_points))
             part_surfaces = torch.stack(part_surfaces, dim=0) # [N, P, 6]
-            image_path = resolve_path(data_config['image_path'])
+            image_path = data_config['image_path']
             # Robustly load WebP/alpha images and resize
             pil_image = Image.open(image_path)
             # Apply optional rotation on the PIL image first (needs RGB mode)
@@ -651,8 +648,6 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
         # Because the number of parts is not fixed.
         # Please see BatchedObjaversePartDataset for batched training.
         data_config = self.data_configs[idx]
-        cache = getattr(self, "configs", {}).get("dataset_cache", {})
-        prefetch_data_configs(self.data_configs, idx + 1, int(cache.get("prefetch_window", 0)))
         try:
             return self._get_data_by_config(data_config)
         except Exception as exc:
@@ -723,8 +718,6 @@ class BatchedObjaversePartDataset(ObjaversePartDataset):
         if len(data_config) == 0:
             # placeholder
             return {}
-        cache = getattr(self, "configs", {}).get("dataset_cache", {})
-        prefetch_data_configs(self.data_configs, idx + 1, int(cache.get("prefetch_window", 0)))
         try:
             return self._get_data_by_config(data_config)
         except Exception as exc:
