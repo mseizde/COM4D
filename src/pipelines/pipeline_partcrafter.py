@@ -2801,7 +2801,6 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         scene_mix_cutoff: Union[int, float] = 10,
         mesh_dense_depth: int = 8,
         mesh_hierarchical_depth: int = 9,
-        strict_static_mask_condition: bool = False,
     ):
         total_parts = num_static + num_dynamic
         if total_parts == 0:
@@ -2858,11 +2857,6 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             if static_scene_embeds.shape[0] != num_static:
                 static_scene_embeds = self._tile_history_tensor(static_scene_embeds, num_static)
                 static_scene_uncond = self._tile_history_tensor(static_scene_uncond, num_static)
-
-        if strict_static_mask_condition and static_scene_embeds is not None:
-            static_full_embeds = static_scene_embeds
-            static_full_uncond = static_scene_uncond
-            print("Strict static mask conditioning: using selected static-mask embeds for scene matrix denoising")
 
         dynamic_embeds = None
         dynamic_uncond = None
@@ -3413,7 +3407,6 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         initial_dynamic_meshes: Optional[List[trimesh.Trimesh]] = None,
         mesh_dense_depth: int = 8,
         mesh_hierarchical_depth: int = 9,
-        strict_dynamic_spatial_condition: bool = False,
     ):
 
         foreground_frames_per_object: List[List[PipelineImageInput]] = []
@@ -3434,28 +3427,7 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         print(f"Dynamic embeds shape: {dynamic_embeds.shape}")
 
         static_frames_masked_with_all_masks = []
-        for frame_idx, frame in enumerate(frames):
-            if strict_dynamic_spatial_condition and masks_static:
-                selected_static_masks = [
-                    obj_masks[frame_idx]
-                    for obj_masks in masks_static
-                    if frame_idx < len(obj_masks)
-                ]
-                if selected_static_masks:
-                    combined_static_mask = _combine_masks(selected_static_masks)
-                    static_frames_masked_with_all_masks.append(
-                        _apply_mask(frame, combined_static_mask, keep_foreground=False, dilation_radius=0)
-                    )
-                else:
-                    static_frames_masked_with_all_masks.append(frame)
-            else:
-                ## CONDITION TEST
-                # combined_mask = _combine_masks([masks[obj_idx][frame_idx] for obj_idx in range(len(masks))] + [masks_static[obj_idx][frame_idx] for obj_idx in range(len(masks_static))])
-                # static_frames_masked_with_all_masks.append(_apply_mask(frame, combined_mask, keep_foreground=True))
-                static_frames_masked_with_all_masks.append(frame)
-
-        if strict_dynamic_spatial_condition:
-            print("Strict dynamic spatial conditioning: masking selected static objects out of full-frame spatial embeds")
+        static_frames_masked_with_all_masks = list(frames)
 
         static_embeds = self.encode_image(static_frames_masked_with_all_masks, device, 1)[0]
 
@@ -4154,8 +4126,6 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
         image_size: Optional[int] = None,
         mesh_dense_depth: int = 8,
         mesh_hierarchical_depth: int = 9,
-        strict_static_mask_condition: bool = False,
-        strict_dynamic_spatial_condition: bool = False,
     ):
         if initial_dynamic_meshes is not None and not initial_dynamic_latents_as_frame_zero:
             raise ValueError("initial_dynamic_meshes require initial_dynamic_latents_as_frame_zero=True")
@@ -4235,7 +4205,6 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
                 scene_mix_cutoff=scene_mix_cutoff,
                 mesh_dense_depth=mesh_dense_depth,
                 mesh_hierarchical_depth=mesh_hierarchical_depth,
-                strict_static_mask_condition=strict_static_mask_condition,
             )
             if initial_static_context_latents is not None:
                 # The joint scene pass still initializes dynamic latents, but static
@@ -4306,7 +4275,6 @@ class PartCrafter3D4DInferencePipeline(DiffusionPipeline, TransformerDiffusionMi
             initial_dynamic_meshes=initial_dynamic_meshes,
             mesh_dense_depth=mesh_dense_depth,
             mesh_hierarchical_depth=mesh_hierarchical_depth,
-            strict_dynamic_spatial_condition=strict_dynamic_spatial_condition,
         )
         if initial_static_context_meshes is not None:
             scene_meshes = [mesh.copy() for mesh in initial_static_context_meshes]

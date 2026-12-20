@@ -1,53 +1,19 @@
 from src.utils.typing_utils import *
 
 import json
-import math
-import os
 import random
 
-import accelerate
 import torch
 from torchvision import transforms
 from torchvision.transforms import functional as TVF
 import numpy as np
 from PIL import Image
-from tqdm import tqdm
 
 from src.utils.data_utils import load_surface, load_surfaces
 from src.datasets.local_cache import prefetch_data_configs, resolve_path
 from src.datasets.packing import pack_configs
 
 # --- Robust image loader for WebP/alpha ---
-def _load_rgb_image(image_path: str, size: tuple[int, int]) -> torch.Tensor:
-    """
-    Open an image (incl. WebP with alpha), composite on white, resize, and return
-    a uint8 tensor shaped [H, W, 3]. Handles animated WebP by taking frame 0.
-    """
-    im = Image.open(image_path)  # do NOT pass custom mode
-    # If animated (e.g., WebP), use first frame
-    if getattr(im, "is_animated", False):
-        try:
-            im.seek(0)
-        except Exception:
-            pass
-    # Ensure it is fully loaded before further ops (avoids lazy-loading issues)
-    im.load()
-
-    # Handle transparency correctly: composite onto white before dropping alpha
-    if im.mode in ("RGBA", "LA"):
-        bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
-        im = Image.alpha_composite(bg, im.convert("RGBA")).convert("RGB")
-    else:
-        im = im.convert("RGB")
-
-    # Resize with a stable resampler
-    im = im.resize(size, Image.Resampling.BILINEAR)
-
-    # Convert to tensor HWC uint8
-    arr = np.asarray(im, dtype=np.uint8)
-    return torch.from_numpy(arr)
-
-
 def _load_rgb_pil(image_path: str) -> Image.Image:
     im = Image.open(image_path)
     if getattr(im, "is_animated", False):
@@ -63,58 +29,6 @@ def _load_rgb_pil(image_path: str) -> Image.Image:
         im = im.convert("RGB")
     return im
 
-
-def _vector_norm(values) -> float:
-    if not isinstance(values, (list, tuple)):
-        return 0.0
-    try:
-        return float(np.linalg.norm(np.asarray(values, dtype=np.float32)))
-    except Exception:
-        return 0.0
-
-
-def _is_static_manifest_part(
-    frame: dict,
-    part_idx: int,
-    *,
-    velocity_epsilon: float,
-    name_prefixes: tuple[str, ...],
-) -> bool:
-    names = frame.get("object_names")
-    if isinstance(names, (list, tuple)) and part_idx < len(names):
-        name = str(names[part_idx])
-        if name_prefixes and name.startswith(name_prefixes):
-            return True
-
-    linear_velocities = frame.get("object_linear_velocity")
-    angular_velocities = frame.get("object_angular_velocity")
-    if (
-        isinstance(linear_velocities, (list, tuple))
-        and isinstance(angular_velocities, (list, tuple))
-        and part_idx < len(linear_velocities)
-        and part_idx < len(angular_velocities)
-    ):
-        return (
-            _vector_norm(linear_velocities[part_idx]) <= velocity_epsilon
-            and _vector_norm(angular_velocities[part_idx]) <= velocity_epsilon
-        )
-    return False
-
-
-def _masked_image_tensor(
-    image: Image.Image,
-    mask_path: str,
-    size: tuple[int, int],
-    *,
-    background: tuple[int, int, int] = (255, 255, 255),
-) -> torch.Tensor:
-    mask = Image.open(resolve_path(mask_path)).convert("L")
-    image = image.resize(size, Image.Resampling.BILINEAR)
-    mask = mask.resize(size, Image.Resampling.NEAREST)
-    bg = Image.new("RGB", image.size, background)
-    hard_mask = mask.point(lambda value: 255 if value > 127 else 0)
-    masked = Image.composite(image, bg, hard_mask)
-    return torch.from_numpy(np.asarray(masked, dtype=np.uint8).copy())
 
 def _extract_single_surface_array(surface_data: dict, num_points: int) -> torch.Tensor:
     """Return a single [P,6] surface tensor from a loaded npy dict.
@@ -165,69 +79,13 @@ def _count_surface_parts(surface_path: str) -> int:
 
 
 _PART_ALIGNED_FRAME_FIELDS = (
-    "object_names", "motion_types", "object_translation", "object_quaternion_xyzw",
-    "object_linear_velocity", "object_angular_velocity", "object_scale", "visibility",
-    "visibility_valid", "visible_mask_paths", "amodal_mask_paths",
-    "visible_mask_area", "amodal_mask_area", "mask_touches_border",
-    "sensor_coverage_proxy", "observation_quality",
-    "object_symmetry",
+    "object_names",
+    "motion_types",
+    "visible_mask_paths",
+    "amodal_mask_paths",
 )
 
 MOTION_TYPE_TO_ID = {"static": 0, "dynamic-rigid": 1, "dynamic-deformable": 2}
-
-
-def sample_ordered_orbit_indices(
-    num_available: int,
-    num_selected: int,
-    modes=("contiguous", "uniform", "stratified"),
-    stride_choices=(1, 2),
-    reverse_probability: float = 0.5,
-    index_jitter: int = 1,
-    rng=None,
-) -> list[int]:
-    """Sample an ordered subset from a closed orbit without assuming fixed spacing."""
-    rng = rng or random
-    if not 1 <= num_selected <= num_available:
-        raise ValueError("num_selected must be in [1, num_available]")
-    modes = [str(mode) for mode in modes]
-    if not modes:
-        raise ValueError("At least one orbit sampling mode is required")
-    mode = rng.choice(modes)
-    start = rng.randrange(num_available)
-    if num_selected == num_available:
-        indices = [(start + offset) % num_available for offset in range(num_available)]
-    elif mode == "contiguous":
-        valid_strides = [
-            max(1, int(value)) for value in stride_choices
-            if math.gcd(max(1, int(value)), num_available) == 1
-            or max(1, int(value)) * (num_selected - 1) < num_available
-        ] or [1]
-        stride = rng.choice(valid_strides)
-        indices = [(start + stride * offset) % num_available for offset in range(num_selected)]
-    elif mode in {"uniform", "stratified"}:
-        # Work in continuous bins around the circle, then preserve cyclic order.
-        selected = []
-        used = set()
-        for offset in range(num_selected):
-            center = offset * num_available / num_selected
-            if mode == "stratified":
-                center += rng.uniform(-0.4, 0.4) * num_available / num_selected
-            elif index_jitter > 0:
-                center += rng.randint(-index_jitter, index_jitter)
-            candidate = (start + int(round(center))) % num_available
-            while candidate in used:
-                candidate = (candidate + 1) % num_available
-            used.add(candidate)
-            selected.append(candidate)
-        indices = selected
-    else:
-        raise ValueError(f"Unknown orbit sampling mode: {mode}")
-    if rng.random() < float(reverse_probability):
-        # Reflect the forward offsets around the chosen start. This gives a
-        # genuine backwards contiguous walk (s, s-1, s-2, ...) rather than a
-        # large first jump produced by merely reversing the selected list.
-        indices = [(2 * indices[0] - index) % num_available for index in indices]
-    return indices
 
 
 def _selected_part_indices(frame: dict, include_name_prefixes: tuple[str, ...],
@@ -308,261 +166,6 @@ def _data_config_key(data_config: dict) -> str:
     return str(data_config.get("surface_path", ""))
 
 
-def _as_float_tensor(value, shape: tuple[int, ...]) -> Optional[torch.Tensor]:
-    if value is None:
-        return None
-    arr = np.asarray(value, dtype=np.float32)
-    if arr.shape == shape:
-        return torch.from_numpy(arr)
-    flat = arr.reshape(-1)
-    expected = int(np.prod(shape))
-    if flat.size == expected:
-        return torch.from_numpy(flat.reshape(shape))
-    return None
-
-
-
-_DEFAULT_TRAINING_COORDINATE_CONVENTION = {
-    "world": "right_handed_z_up_meters",
-    "world_origin": "fixed_scene_origin",
-    "object_origin": "center_of_mass_for_physics_else_asset_origin",
-    "quaternion": "xyzw_object_to_world",
-    "scale": "uniform_canonical_to_world",
-}
-
-
-def _to_plain_dict(value) -> dict:
-    if value is None:
-        return {}
-    if hasattr(value, "items"):
-        return {str(k): _to_plain_dict(v) if hasattr(v, "items") else v for k, v in value.items()}
-    return {}
-
-
-def _pose_convention_enabled(config: dict) -> bool:
-    return bool(config.get("enabled", config.get("normalize_object_pose", False)))
-
-
-def _as_rotation_matrix(value, *, name: str) -> np.ndarray:
-    if value is None:
-        return np.eye(3, dtype=np.float32)
-    arr = np.asarray(value, dtype=np.float32)
-    if arr.shape == (3, 3):
-        return arr
-    flat = arr.reshape(-1)
-    if flat.size == 9:
-        return flat.reshape(3, 3)
-    raise ValueError(f"{name} must be a 3x3 rotation/basis matrix")
-
-
-def _as_translation_vector(value, *, name: str) -> np.ndarray:
-    if value is None:
-        return np.zeros(3, dtype=np.float32)
-    arr = np.asarray(value, dtype=np.float32).reshape(-1)
-    if arr.size != 3:
-        raise ValueError(f"{name} must contain 3 values")
-    return arr
-
-
-def _quat_xyzw_to_matrix(quat: np.ndarray) -> np.ndarray:
-    q = np.asarray(quat, dtype=np.float32).reshape(4)
-    norm = np.linalg.norm(q)
-    if norm <= 1e-8:
-        return np.eye(3, dtype=np.float32)
-    x, y, z, w = q / norm
-    return np.asarray([
-        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-    ], dtype=np.float32)
-
-
-def _matrix_to_quat_xyzw(matrix: np.ndarray) -> list[float]:
-    m = np.asarray(matrix, dtype=np.float32).reshape(3, 3)
-    trace = float(np.trace(m))
-    if trace > 0.0:
-        s = np.sqrt(trace + 1.0) * 2.0
-        w = 0.25 * s
-        x = (m[2, 1] - m[1, 2]) / s
-        y = (m[0, 2] - m[2, 0]) / s
-        z = (m[1, 0] - m[0, 1]) / s
-    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
-        s = np.sqrt(max(1.0 + m[0, 0] - m[1, 1] - m[2, 2], 0.0)) * 2.0
-        x = 0.25 * s
-        y = (m[0, 1] + m[1, 0]) / max(s, 1e-8)
-        z = (m[0, 2] + m[2, 0]) / max(s, 1e-8)
-        w = (m[2, 1] - m[1, 2]) / max(s, 1e-8)
-    elif m[1, 1] > m[2, 2]:
-        s = np.sqrt(max(1.0 + m[1, 1] - m[0, 0] - m[2, 2], 0.0)) * 2.0
-        x = (m[0, 1] + m[1, 0]) / max(s, 1e-8)
-        y = 0.25 * s
-        z = (m[1, 2] + m[2, 1]) / max(s, 1e-8)
-        w = (m[0, 2] - m[2, 0]) / max(s, 1e-8)
-    else:
-        s = np.sqrt(max(1.0 + m[2, 2] - m[0, 0] - m[1, 1], 0.0)) * 2.0
-        x = (m[0, 2] + m[2, 0]) / max(s, 1e-8)
-        y = (m[1, 2] + m[2, 1]) / max(s, 1e-8)
-        z = 0.25 * s
-        w = (m[1, 0] - m[0, 1]) / max(s, 1e-8)
-    q = np.asarray([x, y, z, w], dtype=np.float32)
-    q /= max(float(np.linalg.norm(q)), 1e-8)
-    return [float(v) for v in q]
-
-
-def _normalize_source_quaternion(quat, order: str, direction: str) -> np.ndarray:
-    raw = np.asarray(quat, dtype=np.float32).reshape(4)
-    order = str(order).lower()
-    if order == "xyzw":
-        q = raw
-    elif order == "wxyz":
-        q = np.asarray([raw[1], raw[2], raw[3], raw[0]], dtype=np.float32)
-    else:
-        raise ValueError("object pose convention quaternion_order must be 'xyzw' or 'wxyz'")
-    norm = np.linalg.norm(q)
-    if norm <= 1e-8:
-        q = np.asarray([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
-    else:
-        q = q / norm
-    direction = str(direction).lower()
-    if direction in ("object_to_world", "object-to-world"):
-        return q
-    if direction in ("world_to_object", "world-to-object"):
-        q = q.copy()
-        q[:3] *= -1.0
-        return q
-    raise ValueError(
-        "object pose convention quaternion_direction must be 'object_to_world' or 'world_to_object'"
-    )
-
-
-def _merge_pose_conventions(manifest: Optional[dict], config: dict) -> dict:
-    merged = {}
-    if isinstance(manifest, dict):
-        merged.update(manifest)
-    merged.update(config)
-    return merged
-
-
-def _convert_object_pose_to_training_convention(
-    translations,
-    quaternions,
-    scales,
-    convention: dict,
-) -> tuple[list[list[float]], list[list[float]], Optional[list[list[float]]]]:
-    """Convert manifest pose fields into COM4D's normalized training convention.
-
-    The conversion is opt-in. It expects source object-to-world poses and emits
-    right-handed +Z-up meter translations, XYZW object-to-world quaternions, and
-    uniform canonical-to-world scale.
-    """
-    if not _pose_convention_enabled(convention):
-        return translations, quaternions, scales
-
-    meters_per_unit = float(convention.get("meters_per_unit", 1.0))
-    scale_multiplier = float(convention.get("scale_multiplier", 1.0))
-    source_to_training = convention.get("source_to_training", {}) or {}
-    world_rotation = _as_rotation_matrix(
-        source_to_training.get("rotation", convention.get("world_rotation")),
-        name="source_to_training.rotation",
-    )
-    world_translation = _as_translation_vector(
-        source_to_training.get("translation", convention.get("world_translation")),
-        name="source_to_training.translation",
-    )
-    object_mapping = convention.get("source_object_from_training_object", {}) or {}
-    object_rotation_value = object_mapping.get("rotation", convention.get("object_rotation", None))
-    if object_rotation_value is None:
-        object_rotation = np.linalg.inv(world_rotation).astype(np.float32)
-    else:
-        object_rotation = _as_rotation_matrix(
-            object_rotation_value,
-            name="source_object_from_training_object.rotation",
-        )
-    quat_order = convention.get("quaternion_order", "xyzw")
-    quat_direction = convention.get("quaternion_direction", "object_to_world")
-
-    converted_t = []
-    converted_q = []
-    for translation, quaternion in zip(translations, quaternions):
-        source_t = np.asarray(translation, dtype=np.float32).reshape(3)
-        train_t = world_rotation @ (source_t * meters_per_unit) + world_translation
-        source_q = _normalize_source_quaternion(quaternion, quat_order, quat_direction)
-        source_r = _quat_xyzw_to_matrix(source_q)
-        train_r = world_rotation @ source_r @ object_rotation
-        converted_t.append([float(v) for v in train_t])
-        converted_q.append(_matrix_to_quat_xyzw(train_r))
-
-    converted_s = None
-    if scales is not None:
-        converted_s = []
-        for value in scales:
-            raw = value[0] if isinstance(value, (list, tuple)) else value
-            converted_s.append([float(raw) * scale_multiplier])
-    return converted_t, converted_q, converted_s
-
-
-def _convert_object_velocity_to_training_convention(linear, angular, convention):
-    if not _pose_convention_enabled(convention):
-        return linear, angular
-    meters_per_unit = float(convention.get("meters_per_unit", 1.0))
-    source_to_training = convention.get("source_to_training", {}) or {}
-    world_rotation = _as_rotation_matrix(
-        source_to_training.get("rotation", convention.get("world_rotation")),
-        name="source_to_training.rotation",
-    )
-    converted_linear = [
-        [float(v) for v in world_rotation @ (np.asarray(value, dtype=np.float32) * meters_per_unit)]
-        for value in linear
-    ]
-    converted_angular = [
-        [float(v) for v in world_rotation @ np.asarray(value, dtype=np.float32)]
-        for value in angular
-    ]
-    return converted_linear, converted_angular
-
-def _camera_condition_from_frame(frame: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    intr = _as_float_tensor(
-        frame.get("intrinsics", frame.get("K", frame.get("camera_intrinsics"))),
-        (3, 3),
-    )
-    c2w = _as_float_tensor(
-        frame.get(
-            "camera_to_world",
-            frame.get("c2w", frame.get("world_from_camera", frame.get("transform_matrix"))),
-        ),
-        (4, 4),
-    )
-    w2c = _as_float_tensor(
-        frame.get(
-            "world_to_camera",
-            frame.get("w2c", frame.get("camera_from_world", frame.get("extrinsics_camera_from_world"))),
-        ),
-        (4, 4),
-    )
-    if c2w is None and w2c is not None:
-        c2w = torch.linalg.inv(w2c.float())
-    if intr is None or c2w is None:
-        return torch.zeros(25, dtype=torch.float32), torch.tensor(False)
-    return torch.cat([intr.float().reshape(-1), c2w.float().reshape(-1)], dim=0), torch.tensor(True)
-
-
-def _frame_time_from_frame(frame: dict, fallback_index: int, sequence_len: int) -> torch.Tensor:
-    for key in ("tau", "frame_time", "time", "timestamp"):
-        if key in frame:
-            try:
-                return torch.tensor(float(frame[key]), dtype=torch.float32)
-            except (TypeError, ValueError):
-                pass
-    frame_idx = frame.get("frame_index", frame.get("frame", fallback_index))
-    try:
-        frame_idx = float(frame_idx)
-    except (TypeError, ValueError):
-        frame_idx = float(fallback_index)
-    denom = max(float(sequence_len - 1), 1.0)
-    return torch.tensor(frame_idx / denom, dtype=torch.float32)
-
-
-
 class ObjaversePartDataset(torch.utils.data.Dataset):
     def __init__(
         self, 
@@ -596,9 +199,6 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
         self.exclude_object_names = frozenset(
             str(value) for value in configs['dataset'].get('exclude_object_names', [])
         )
-        self.object_pose_convention_config = _to_plain_dict(
-            configs['dataset'].get('object_pose_convention', {})
-        )
         self.use_object_mask_conditioning = bool(
             configs['dataset'].get('use_object_mask_conditioning', False)
         )
@@ -612,40 +212,12 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
             raise ValueError(
                 "dataset.object_mask_conditioning_source must be 'visible' or 'amodal'"
             )
-        self.object_mask_conditioning_static_mode = str(
-            configs['dataset'].get('object_mask_conditioning_static_mode', 'mask')
-        )
-        if self.object_mask_conditioning_static_mode not in {'mask', 'full_frame'}:
-            raise ValueError(
-                "dataset.object_mask_conditioning_static_mode must be 'mask' or 'full_frame'"
-            )
-        self.static_object_velocity_epsilon = float(
-            configs['dataset'].get('static_object_velocity_epsilon', 1e-6)
-        )
-        self.static_object_name_prefixes = tuple(
-            str(value) for value in configs['dataset'].get(
-                'static_object_name_prefixes', []
-            )
-        )
-        if _pose_convention_enabled(self.object_pose_convention_config):
-            self.object_pose_convention_config.setdefault(
-                "target", _DEFAULT_TRAINING_COORDINATE_CONVENTION
-            )
         configured_num_spatial_parts = configs['dataset'].get('num_spatial_parts', None)
         self.num_spatial_parts = int(configured_num_spatial_parts) if configured_num_spatial_parts is not None else None
         configured_max_spatial_parts = configs['dataset'].get('max_num_spatial_parts', None)
         self.max_num_spatial_parts = int(configured_max_spatial_parts) if configured_max_spatial_parts is not None else None
         self.max_spatiotemporal_grid_retries = int(configs['dataset'].get('max_spatiotemporal_grid_retries', 64))
         self._bad_spatiotemporal_configs = set()
-        self.frame_sampling_strategy = str(configs['dataset'].get('frame_sampling_strategy', 'linear'))
-        self.orbit_sampling_modes = list(configs['dataset'].get(
-            'orbit_sampling_modes', ['contiguous', 'uniform', 'stratified']
-        ))
-        self.orbit_reverse_probability = float(
-            configs['dataset'].get('orbit_reverse_probability', 0.5)
-        )
-        self.orbit_index_jitter = int(configs['dataset'].get('orbit_index_jitter', 1))
-
         self.rotating_ratio = configs['dataset'].get('rotating_ratio', 0.0)
         self.rotating_degree = configs['dataset'].get('rotating_degree', 10.0)
         self.transform = transforms.Compose([
@@ -839,32 +411,12 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
             F = len(frames)
             stride = int(self.configs['dataset'].get('temporal_stride', 2))
             stride_choices = self.configs['dataset'].get('temporal_stride_choices', None)
-            is_closed_orbit = bool(frames and frames[0].get('closed_orbit', False))
-            if self.frame_sampling_strategy == 'orbit_mixed' or is_closed_orbit:
-                frame_policy = frames[0]
-                chosen_indices = sample_ordered_orbit_indices(
-                    F,
-                    k,
-                    modes=frame_policy.get('orbit_sampling_modes', self.orbit_sampling_modes),
-                    stride_choices=list(stride_choices) if stride_choices else (1, 2),
-                    reverse_probability=float(frame_policy.get(
-                        'orbit_reverse_probability', self.orbit_reverse_probability
-                    )),
-                    index_jitter=int(frame_policy.get(
-                        'orbit_index_jitter', self.orbit_index_jitter
-                    )),
-                )
-                s = chosen_indices[0]
-                chosen = [frames[index] for index in chosen_indices]
-            else:
-                if stride_choices:
-                    stride = int(random.choice(list(stride_choices)))
-                stride = max(stride, 1)
-                max_start = max((F - 1) - stride * (k - 1), 0)
-                valid_starts = list(range(0, max_start + 1, stride)) or [0]
-                s = random.choice(valid_starts)
-                chosen_indices = [min(s + stride * i, F - 1) for i in range(k)]
-                chosen = [frames[index] for index in chosen_indices]
+            stride = max(stride, 1)
+            max_start = max((F - 1) - stride * (k - 1), 0)
+            valid_starts = list(range(0, max_start + 1, stride)) or [0]
+            s = random.choice(valid_starts)
+            chosen_indices = [min(s + stride * i, F - 1) for i in range(k)]
+            chosen = [frames[index] for index in chosen_indices]
             # Load surfaces per chosen frame
             part_surfaces = []
             part_latents = []
@@ -872,26 +424,7 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
             used_cached_latents = False
             images_list = []
             images_full_list = []
-            # [center_x, center_y, width, height, area, valid], all normalized
-            # in the resized full-image coordinate system.  Kept separate from
-            # masked RGB so pose heads can use clean image-plane geometry.
-            pose_mask_features_list = []
-            camera_list = []
-            has_camera_list = []
-            frame_time_list = []
-            visibility_list = []
-            visibility_valid_list = []
-            observation_quality_list = []
-            non_border_list = []
-            translation_list = []
-            quaternion_list = []
-            scale_list = []
-            pose_valid_list = []
-            linear_velocity_list = []
-            angular_velocity_list = []
-            velocity_valid_list = []
             motion_type_list = []
-            canonical_surfaces = None
             for local_idx, fr in enumerate(chosen):
                 surface_path = resolve_path(fr['surface_path'])
                 image_path = resolve_path(fr['image_path'])
@@ -942,16 +475,7 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
                     surface_data = np.load(surface_path, allow_pickle=True).item()
                     used_raw_surfaces = True
                 if frame_latents is None:
-                    collapse_canonical_object = bool(
-                        self.spatiotemporal_grid
-                        and expected_parts == 1
-                        and fr.get("canonical_only", False)
-                    )
-                    if collapse_canonical_object:
-                        # Objaverse point files retain their mesh decomposition in
-                        # ``parts``, while this source intentionally trains each asset
-                        # as one rigid object. Align the surface representation with
-                        # the manifest's one object_name before part-aligned filtering.
+                    if self.spatiotemporal_grid and expected_parts == 1 and "object" in surface_data:
                         surface_data = _collapse_surface_to_object(surface_data)
                     fr, surface_data = _filter_frame_parts(
                         fr,
@@ -959,8 +483,6 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
                         self.include_object_name_prefixes,
                         self.exclude_object_names,
                     )
-                camera_condition, has_camera = _camera_condition_from_frame(fr)
-                frame_time = _frame_time_from_frame(fr, chosen_indices[local_idx], F)
                 if self.spatiotemporal_grid:
                     if frame_latents is not None:
                         part_latents.append(frame_latents)
@@ -983,126 +505,9 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
                     if len(raw_motion_types) != repeat_count:
                         raise ValueError(f"motion_types must have {repeat_count} values for {surface_path}")
                     motion_type_list.extend(MOTION_TYPE_TO_ID[str(value)] for value in raw_motion_types)
-                    if canonical_surfaces is None and fr.get("canonical_surface_path"):
-                        if frame_latents is not None:
-                            raise ValueError("Cached-latent frames cannot also request canonical point surfaces")
-                        canonical_data = np.load(
-                            resolve_path(fr["canonical_surface_path"]), allow_pickle=True
-                        ).item()
-                        if collapse_canonical_object:
-                            canonical_data = _collapse_surface_to_object(canonical_data)
-                        elif "parts" in canonical_data:
-                            canonical_data = {
-                                **canonical_data,
-                                "parts": canonical_data["parts"][:repeat_count],
-                            }
-                        canonical_surfaces = _extract_part_surface_arrays(
-                            canonical_data, self.surface_num_points, max_parts=repeat_count
-                        )
                 else:
                     part_surfaces.append(_extract_single_surface_array(surface_data, self.surface_num_points))
                     repeat_count = 1
-                camera_list.extend([camera_condition] * repeat_count)
-                has_camera_list.extend([has_camera] * repeat_count)
-                frame_time_list.extend([frame_time] * repeat_count)
-                raw_visibility = fr.get("visibility", 0.0)
-                if isinstance(raw_visibility, (list, tuple)):
-                    if len(raw_visibility) != repeat_count:
-                        raise ValueError(
-                            f"visibility must have {repeat_count} values for {surface_path}"
-                        )
-                    visibility_list.extend(float(value) for value in raw_visibility)
-                else:
-                    visibility_list.extend([float(raw_visibility)] * repeat_count)
-                raw_visibility_valid = fr.get("visibility_valid", False)
-                if isinstance(raw_visibility_valid, (list, tuple)):
-                    if len(raw_visibility_valid) != repeat_count:
-                        raise ValueError(
-                            f"visibility_valid must have {repeat_count} values for {surface_path}"
-                        )
-                    visibility_valid_list.extend(bool(value) for value in raw_visibility_valid)
-                else:
-                    visibility_valid_list.extend([bool(raw_visibility_valid)] * repeat_count)
-
-                raw_quality = fr.get("observation_quality", raw_visibility)
-                if isinstance(raw_quality, (list, tuple)):
-                    if len(raw_quality) != repeat_count:
-                        raise ValueError(
-                            f"observation_quality must have {repeat_count} values for {surface_path}"
-                        )
-                    observation_quality_list.extend(float(value) for value in raw_quality)
-                else:
-                    observation_quality_list.extend([float(raw_quality)] * repeat_count)
-
-                raw_border = fr.get("mask_touches_border", False)
-                if isinstance(raw_border, (list, tuple)):
-                    if len(raw_border) != repeat_count:
-                        raise ValueError(
-                            f"mask_touches_border must have {repeat_count} values for {surface_path}"
-                        )
-                    non_border_list.extend(not bool(value) for value in raw_border)
-                else:
-                    non_border_list.extend([not bool(raw_border)] * repeat_count)
-
-                translations = fr.get("object_translation")
-                quaternions = fr.get("object_quaternion_xyzw")
-                scales = fr.get("object_scale")
-                linear_velocities = fr.get("object_linear_velocity")
-                angular_velocities = fr.get("object_angular_velocity")
-                pose_valid = (
-                    isinstance(translations, (list, tuple))
-                    and isinstance(quaternions, (list, tuple))
-                    and len(translations) == repeat_count
-                    and len(quaternions) == repeat_count
-                )
-                scale_valid = isinstance(scales, (list, tuple)) and len(scales) == repeat_count
-                if pose_valid:
-                    normalized_scales = (
-                        [[float(value)] if not isinstance(value, (list, tuple)) else [float(value[0])] for value in scales]
-                        if scale_valid else None
-                    )
-                    frame_convention = _merge_pose_conventions(
-                        data_config.get('coordinate_convention', None),
-                        _to_plain_dict(fr.get('coordinate_convention', None)),
-                    )
-                    pose_convention = _merge_pose_conventions(
-                        frame_convention, self.object_pose_convention_config
-                    )
-                    translations, quaternions, converted_scales = _convert_object_pose_to_training_convention(
-                        translations, quaternions, normalized_scales, pose_convention
-                    )
-                    translation_list.extend(translations)
-                    quaternion_list.extend(quaternions)
-                    if converted_scales is not None:
-                        scale_list.extend(converted_scales)
-                    else:
-                        scale_list.extend([[1.0]] * repeat_count)
-                    pose_valid_list.extend([True] * repeat_count)
-                    velocity_valid = (
-                        isinstance(linear_velocities, (list, tuple))
-                        and isinstance(angular_velocities, (list, tuple))
-                        and len(linear_velocities) == repeat_count
-                        and len(angular_velocities) == repeat_count
-                    )
-                    if velocity_valid:
-                        linear_velocities, angular_velocities = _convert_object_velocity_to_training_convention(
-                            linear_velocities, angular_velocities, pose_convention
-                        )
-                        linear_velocity_list.extend(linear_velocities)
-                        angular_velocity_list.extend(angular_velocities)
-                        velocity_valid_list.extend([True] * repeat_count)
-                    else:
-                        linear_velocity_list.extend([[0.0, 0.0, 0.0]] * repeat_count)
-                        angular_velocity_list.extend([[0.0, 0.0, 0.0]] * repeat_count)
-                        velocity_valid_list.extend([False] * repeat_count)
-                else:
-                    translation_list.extend([[0.0, 0.0, 0.0]] * repeat_count)
-                    quaternion_list.extend([[0.0, 0.0, 0.0, 1.0]] * repeat_count)
-                    scale_list.extend([[1.0]] * repeat_count)
-                    pose_valid_list.extend([False] * repeat_count)
-                    linear_velocity_list.extend([[0.0, 0.0, 0.0]] * repeat_count)
-                    angular_velocity_list.extend([[0.0, 0.0, 0.0]] * repeat_count)
-                    velocity_valid_list.extend([False] * repeat_count)
                 # Load image per frame
                 pil_image = _load_rgb_pil(image_path)
                 rotation_angle = None
@@ -1125,55 +530,25 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
                         raise ValueError(
                             f"Object-mask conditioning requires {mask_key} with {repeat_count} entries for {surface_path}"
                         )
-                    for part_idx, mask_path in enumerate(mask_paths):
-                        use_full_frame_for_part = (
-                            self.object_mask_conditioning_static_mode == 'full_frame'
-                            and _is_static_manifest_part(
-                                fr,
-                                part_idx,
-                                velocity_epsilon=self.static_object_velocity_epsilon,
-                                name_prefixes=self.static_object_name_prefixes,
-                            )
-                        )
-                        if use_full_frame_for_part:
-                            images_list.append(full_image_tensor)
-                            pose_mask_features_list.append([0.0] * 6)
-                        else:
-                            mask_image = Image.open(resolve_path(mask_path)).convert("L")
-                            if rotation_angle is not None:
-                                mask_image = TVF.rotate(mask_image, rotation_angle, fill=0)
-                            resized_image = pil_image.resize(self.image_size, Image.Resampling.BILINEAR)
-                            mask_image = mask_image.resize(self.image_size, Image.Resampling.NEAREST)
-                            bg = Image.new("RGB", resized_image.size, (255, 255, 255))
-                            hard_mask = mask_image.point(lambda value: 255 if value > 127 else 0)
-                            masked = Image.composite(resized_image, bg, hard_mask)
-                            images_list.append(torch.from_numpy(np.asarray(masked, dtype=np.uint8).copy()))
-                            mask_array = np.asarray(hard_mask, dtype=np.uint8) > 0
-                            ys, xs = np.nonzero(mask_array)
-                            height, width = mask_array.shape
-                            if len(xs):
-                                x0, x1 = xs.min(), xs.max() + 1
-                                y0, y1 = ys.min(), ys.max() + 1
-                                pose_mask_features_list.append([
-                                    float((x0 + x1) * 0.5 / width),
-                                    float((y0 + y1) * 0.5 / height),
-                                    float((x1 - x0) / width),
-                                    float((y1 - y0) / height),
-                                    float(mask_array.mean()), 1.0,
-                                ])
-                            else:
-                                pose_mask_features_list.append([0.0] * 6)
+                    for mask_path in mask_paths:
+                        mask_image = Image.open(resolve_path(mask_path)).convert("L")
+                        if rotation_angle is not None:
+                            mask_image = TVF.rotate(mask_image, rotation_angle, fill=0)
+                        resized_image = pil_image.resize(self.image_size, Image.Resampling.BILINEAR)
+                        mask_image = mask_image.resize(self.image_size, Image.Resampling.NEAREST)
+                        bg = Image.new("RGB", resized_image.size, (255, 255, 255))
+                        hard_mask = mask_image.point(lambda value: 255 if value > 127 else 0)
+                        masked = Image.composite(resized_image, bg, hard_mask)
+                        images_list.append(torch.from_numpy(np.asarray(masked, dtype=np.uint8).copy()))
                         if self.return_full_frame_conditioning:
                             images_full_list.append(full_image_tensor)
                 else:
                     if self.spatiotemporal_grid:
                         images_list.extend([full_image_tensor] * repeat_count)
-                        pose_mask_features_list.extend([[0.0] * 6] * repeat_count)
                         if self.return_full_frame_conditioning:
                             images_full_list.extend([full_image_tensor] * repeat_count)
                     else:
                         images_list.append(full_image_tensor)
-                        pose_mask_features_list.append([0.0] * 6)
                         if self.return_full_frame_conditioning:
                             images_full_list.append(full_image_tensor)
             if self.spatiotemporal_grid:
@@ -1186,27 +561,7 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
             else:
                 part_surfaces = torch.stack(part_surfaces, dim=0)  # [N, P, 6]
             images = torch.stack(images_list, dim=0)  # [N, H, W, 3]
-            out = {
-                "images": images,
-                "pose_mask_features": torch.tensor(pose_mask_features_list, dtype=torch.float32),
-                "camera_params": torch.stack(camera_list, dim=0),
-                "has_camera": torch.stack(has_camera_list, dim=0).bool(),
-                "frame_time": torch.stack(frame_time_list, dim=0),
-                "visibility": torch.tensor(visibility_list, dtype=torch.float32).clamp_(0, 1),
-                "visibility_valid": torch.tensor(visibility_valid_list, dtype=torch.bool),
-                "observation_quality": torch.tensor(observation_quality_list, dtype=torch.float32).clamp_(0, 1),
-                "non_border": torch.tensor(non_border_list, dtype=torch.bool),
-                "object_translation": torch.tensor(translation_list, dtype=torch.float32),
-                "object_quaternion_xyzw": torch.tensor(quaternion_list, dtype=torch.float32),
-                "object_scale": torch.tensor(scale_list, dtype=torch.float32),
-                "object_pose_valid": torch.tensor(pose_valid_list, dtype=torch.bool),
-                "object_linear_velocity": torch.tensor(linear_velocity_list, dtype=torch.float32),
-                "object_angular_velocity": torch.tensor(angular_velocity_list, dtype=torch.float32),
-                "object_velocity_valid": torch.tensor(velocity_valid_list, dtype=torch.bool),
-                "canonical_only": torch.tensor(
-                    bool(frames[0].get("canonical_only", False)), dtype=torch.bool
-                ),
-            }
+            out = {"images": images}
             if used_cached_latents:
                 out["part_latents"] = part_latents
             else:
@@ -1220,11 +575,6 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
             if self.spatiotemporal_grid:
                 out["num_frames"] = torch.LongTensor([k])
                 out["num_spatial_parts"] = torch.LongTensor([int(data_config.get('num_spatial_parts', self.num_spatial_parts or 1))])
-                if canonical_surfaces is not None:
-                    out["canonical_part_surfaces"] = canonical_surfaces
-                    out["spatial_motion_type_ids"] = torch.tensor(
-                        motion_type_list[:canonical_surfaces.shape[0]], dtype=torch.long
-                    )
             if images_full_list:
                 out["images_full"] = torch.stack(images_full_list, dim=0)
             return out
@@ -1429,39 +779,9 @@ class BatchedObjaversePartDataset(ObjaversePartDataset):
                     f"images_full shape must match images shape, got {images_full.shape} and {images.shape}"
                 )
             out["images_full"] = images_full
-        if all("camera_params" in data for data in batch):
-            out["camera_params"] = torch.cat([data["camera_params"] for data in batch], dim=0)
-            out["has_camera"] = torch.cat([data["has_camera"] for data in batch], dim=0)
-            out["frame_time"] = torch.cat([data["frame_time"] for data in batch], dim=0)
-        if all("visibility" in data for data in batch):
-            out["visibility"] = torch.cat([data["visibility"] for data in batch], dim=0)
-            out["visibility_valid"] = torch.cat([data["visibility_valid"] for data in batch], dim=0)
-            out["observation_quality"] = torch.cat([data["observation_quality"] for data in batch], dim=0)
-            out["non_border"] = torch.cat([data["non_border"] for data in batch], dim=0)
-        if all("object_translation" in data for data in batch):
-            out["object_translation"] = torch.cat([data["object_translation"] for data in batch], dim=0)
-            out["object_quaternion_xyzw"] = torch.cat([data["object_quaternion_xyzw"] for data in batch], dim=0)
-            if all("object_scale" in data for data in batch):
-                out["object_scale"] = torch.cat([data["object_scale"] for data in batch], dim=0)
-            out["object_pose_valid"] = torch.cat([data["object_pose_valid"] for data in batch], dim=0)
-            if all("object_velocity_valid" in data for data in batch):
-                out["object_linear_velocity"] = torch.cat([data["object_linear_velocity"] for data in batch], dim=0)
-                out["object_angular_velocity"] = torch.cat([data["object_angular_velocity"] for data in batch], dim=0)
-                out["object_velocity_valid"] = torch.cat([data["object_velocity_valid"] for data in batch], dim=0)
         if all("num_frames" in data and "num_spatial_parts" in data for data in batch):
             out["num_frames"] = torch.cat([data["num_frames"] for data in batch], dim=0)
             out["num_spatial_parts"] = torch.cat([data["num_spatial_parts"] for data in batch], dim=0)
         if all("motion_type_ids" in data for data in batch):
             out["motion_type_ids"] = torch.cat([data["motion_type_ids"] for data in batch], dim=0)
-        if all("canonical_part_surfaces" in data for data in batch):
-            out["canonical_part_surfaces"] = torch.cat(
-                [data["canonical_part_surfaces"] for data in batch], dim=0
-            )
-            out["spatial_motion_type_ids"] = torch.cat(
-                [data["spatial_motion_type_ids"] for data in batch], dim=0
-            )
-        if all("canonical_only" in data for data in batch):
-            out["canonical_only"] = torch.stack(
-                [data["canonical_only"] for data in batch], dim=0
-            )
         return out

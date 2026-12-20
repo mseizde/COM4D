@@ -477,16 +477,6 @@ def main():
         help="Use masked moving object for dynamic conditioning",
     )
     parser.add_argument(
-        "--strict_static_mask_condition",
-        action="store_true",
-        help="Diagnostic: condition static scene latents only on selected static object masks, not full-frame embeds.",
-    )
-    parser.add_argument(
-        "--strict_dynamic_spatial_condition",
-        action="store_true",
-        help="Diagnostic: mask selected static objects out of the dynamic-stage spatial/full-frame condition.",
-    )
-    parser.add_argument(
         "--dynamic_ar_block_size",
         type=int,
         default=8,
@@ -1160,8 +1150,6 @@ def main():
         image_size=args.image_size,
         mesh_dense_depth=args.mesh_dense_depth,
         mesh_hierarchical_depth=args.mesh_hierarchical_depth,
-        strict_static_mask_condition=args.strict_static_mask_condition,
-        strict_dynamic_spatial_condition=args.strict_dynamic_spatial_condition,
     )
 
     gif_preview_scene_meshes = list(getattr(result, "scene_meshes", None) or [])
