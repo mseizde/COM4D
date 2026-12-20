@@ -11,7 +11,7 @@ from pathlib import Path
 import trimesh
 from PIL import Image
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
 
 from src.utils.render_utils import export_renderings, render_sequence_fixed_camera, render_views_around_mesh

@@ -106,15 +106,15 @@ done
 [[ -s "$BASE/vae/config.json" || -s "$BASE/config.json" ]] || { echo "Missing TripoSG weights under $BASE" >&2; exit 1; }
 mkdir -p "$SAM_SAMPLE" "$OUTPUT_ROOT"
 
-micromamba run -n "$COM4D_ENV" python scripts/inference/build_humoto_sam3d_manifest.py \
+micromamba run -n "$COM4D_ENV" python scripts/inference/sam3d_init/build_humoto_sam3d_manifest.py \
   --input-root "$INPUT_ROOT" --sample "$SAMPLE" --output "$MANIFEST"
 
 CUDA_VISIBLE_DEVICES="$SAM3D_GPU" micromamba run -n "$SAM3D_ENV" python \
-  scripts/inference/run_sam3d_teacher_audit.py \
+  scripts/inference/sam3d_init/run_sam3d_inference.py \
   --manifest "$MANIFEST" --output-dir "$SAM_SAMPLE/predictions" \
-  --sam3d-repo "$SAM3D_REPO" --variant internal_raw --seeds 42 --no-render-previews --no-render-alignment
+  --sam3d-repo "$SAM3D_REPO" --variant internal_raw --seeds 42
 
-micromamba run -n "$COM4D_ENV" python scripts/inference/assemble_sam3d_first_frame_scene.py \
+micromamba run -n "$COM4D_ENV" python scripts/inference/sam3d_init/assemble_sam3d_first_frame_scene.py \
   --manifest "$MANIFEST" --predictions "$SAM_SAMPLE/predictions" \
   --output-dir "$SAM_SAMPLE/placed_scene" --sample "$SAMPLE" --seed 42
 
@@ -137,7 +137,7 @@ STATIC_GROUPS=${ORDER_DATA[3]}
 SCENE_PARTS=${ORDER_DATA[4]}
 
 CUDA_VISIBLE_DEVICES="$SAM3D_GPU" micromamba run -n "$COM4D_ENV" python \
-  scripts/inference/prepare_sam3d_triposg_conditioning.py \
+  scripts/inference/sam3d_init/prepare_sam3d_triposg_conditioning.py \
   --scene-glb "$SAM_SAMPLE/placed_scene/sam3d_first_frame_camera_space.glb" \
   --output-dir "$COND" \
   --base-weights-dir "$BASE" \
@@ -194,7 +194,7 @@ if ((${#PIDS[@]})); then run_pending || exit 1; fi
 
 echo "Rendering no-room prediction GIFs with the dedicated com4d-render environment"
 PYOPENGL_PLATFORM=egl EGL_PLATFORM=surfaceless micromamba run -n "$RENDER_ENV" python \
-  scripts/inference/render_sam3d_first_frame_prediction_gifs.py \
+  scripts/inference/sam3d_init/render_sam3d_first_frame_prediction_gifs.py \
   --prediction-root "$OUT_SAMPLE" \
   --frames-dir "$SAMPLE_ROOT/frames"
 

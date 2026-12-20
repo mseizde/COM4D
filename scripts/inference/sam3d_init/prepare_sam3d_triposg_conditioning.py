@@ -140,7 +140,7 @@ def main() -> None:
 
     # Persist the exact encoded arrays so inference can consume them without
     # re-encoding the surfaces once for every transformer checkpoint.
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[3]
     sys.path.insert(0, str(repo_root))
     from src.inference_com4d import _encode_gt_initial_dynamic_latents
     from src.models.autoencoders import TripoSGVAEModel

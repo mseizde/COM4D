@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the three SAM 3D teacher-audit variants from a prepared manifest.
+"""Run SAM 3D Objects on masked frames from a prepared manifest.
 
 This script must run in the ``sam3d-objects`` environment.  It intentionally
 does not compute metrics: ground-truth loading and evaluation belong in the
@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -48,7 +47,7 @@ def parse_args() -> argparse.Namespace:
         "--sam3d-repo",
         type=Path,
         default=Path(os.environ.get(
-            "SAM3D_REPO", str(Path(__file__).resolve().parents[2].parent / "sam-3d-objects")
+            "SAM3D_REPO", str(Path(__file__).resolve().parents[3].parent / "sam-3d-objects")
         )),
     )
     p.add_argument("--config", type=Path, default=None)
@@ -59,9 +58,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-external-r3-to-pytorch3d", action="store_true")
     p.add_argument("--compile", action="store_true")
     p.add_argument("--force", action="store_true")
-    p.add_argument("--no-render-previews", action="store_true", help="Do not render a four-view PNG beside each GLB.")
-    p.add_argument("--preview-size", type=int, default=512, help="Pixel size of each panel in the 2x2 preview sheet.")
-    p.add_argument("--no-render-alignment", action="store_true", help="Do not render RGB/GT/SAM mask comparison sheets.")
     return p.parse_args()
 
 
@@ -98,14 +94,6 @@ def load_pointmap(path: Path, convert_r3: bool, device: torch.device) -> torch.T
         transform = Transform3d().rotate(camera_to_pytorch3d_camera(device=device).rotation).to(device)
         tensor = transform.transform_points(tensor)
     return tensor
-
-
-def render_preview(mesh_path: Path, output_path: Path, size: int) -> None:
-    script = Path(__file__).with_name("render_sam3d_prediction_views.py")
-    subprocess.run(
-        [sys.executable, str(script), "--mesh", str(mesh_path), "--output", str(output_path), "--size", str(size)],
-        check=True,
-    )
 
 
 def main() -> None:
@@ -154,9 +142,6 @@ def main() -> None:
                 out_dir = args.output_dir / sample_id / variant / f"seed_{seed}"
                 metadata_path = out_dir / "prediction.json"
                 if metadata_path.exists() and not args.force:
-                    preview_path = out_dir / "preview_views.png"
-                    if not args.no_render_previews and not preview_path.exists():
-                        render_preview(out_dir / "mesh.glb", preview_path, args.preview_size)
                     run_summary.append({"id": sample_id, "variant": variant, "seed": seed, "status": "skipped"})
                     continue
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -176,8 +161,6 @@ def main() -> None:
                 if glb is None:
                     raise RuntimeError(f"SAM 3D returned no GLB for {sample_id}/{variant}/{seed}")
                 glb.export(out_dir / "mesh.glb")
-                if not args.no_render_previews:
-                    render_preview(out_dir / "mesh.glb", out_dir / "preview_views.png", args.preview_size)
                 np.save(out_dir / "pointmap.npy", tensor_json(output["pointmap"]))
                 record = {
                     "sample_id": sample_id,
@@ -199,13 +182,7 @@ def main() -> None:
                 run_summary.append({"id": sample_id, "variant": variant, "seed": seed, "status": "complete"})
                 torch.cuda.empty_cache()
     (args.output_dir / "run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n")
-    if not args.no_render_alignment:
-        alignment_script = Path(__file__).with_name("render_sam3d_alignment_comparisons.py")
-        subprocess.run(
-            [sys.executable, str(alignment_script), "--manifest", str(args.manifest),
-             "--predictions", str(args.output_dir), "--output-dir", str(args.output_dir)],
-            check=True,
-        )
+
 
 
 if __name__ == "__main__":

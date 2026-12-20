@@ -19,7 +19,7 @@ HUMOTO.
 | Video inference | `src/inference_com4d.py`, `sh/infer.sh`, `sh/process_video.sh` | `infer.json`, `scripts/inference/` |
 | Main thesis evaluation | `sh/evaluate_thesis.sh` | physics, DeformingThings4D, BEHAVE, and 3D-FRONT evaluators under `scripts/eval/` |
 | Latent precomputation experiment | `scripts/preprocess/precompute_physics_latents.py` | standalone utility for the Appendix D benchmark; the reported main training runs did not use it |
-| SAM3D initialization study | `sh/infer_sam3d_first_frame.sh` | SAM3D preparation, alignment, and visualization helpers under `scripts/inference/` |
+| SAM3D initialization study | `sh/infer_sam3d_first_frame.sh` | five focused helpers under `scripts/inference/sam3d_init/` |
 | Supplementary analyses | `scripts/eval/` and `scripts/inference/` | sample manifests and alignment examples alongside the scripts |
 
 The thesis launchers extend the upstream training and inference entrypoints.
