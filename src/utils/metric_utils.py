@@ -149,6 +149,152 @@ def trajectory_acceleration_stats(centers: np.ndarray, fps: float) -> Dict[str, 
         "std": float(np.std(accelerations)),
     }
 
+
+def best_yaw_angle(correlation: np.ndarray, up_axis: str = "z") -> float:
+    """Return the angle maximizing trace(R_up(theta) @ correlation).
+
+    With no horizontal correlation, yaw is unobservable; choose zero.
+    """
+    correlation = np.asarray(correlation, dtype=np.float64)
+    if correlation.shape != (3, 3):
+        raise ValueError("correlation must have shape (3, 3).")
+    up = axis_index(up_axis)
+    i, j = (up + 1) % 3, (up + 2) % 3
+    a = correlation[i, j] - correlation[j, i]
+    b = correlation[i, i] + correlation[j, j]
+    return float(np.arctan2(a, b)) if a != 0.0 or b != 0.0 else 0.0
+
+
+def rotation_matrix_axis(theta: float, up_axis: str) -> np.ndarray:
+    """Right-handed rotation about a positive coordinate axis."""
+    up = axis_index(up_axis)
+    i, j = (up + 1) % 3, (up + 2) % 3
+    rotation = np.eye(3, dtype=np.float64)
+    rotation[i, i] = rotation[j, j] = np.cos(theta)
+    rotation[i, j] = -np.sin(theta)
+    rotation[j, i] = np.sin(theta)
+    return rotation
+
+
+def up_axis_conversion(src_up_axis: str, dst_up_axis: str) -> np.ndarray:
+    """Return a proper rotation mapping a source up axis onto a target up axis."""
+    src = np.zeros(3, dtype=np.float64)
+    dst = np.zeros(3, dtype=np.float64)
+    src[axis_index(src_up_axis)] = 1.0
+    dst[axis_index(dst_up_axis)] = 1.0
+    cross = np.cross(src, dst)
+    sine = float(np.linalg.norm(cross))
+    cosine = float(np.dot(src, dst))
+    if sine < 1e-12:
+        if cosine > 0.0:
+            return np.eye(3, dtype=np.float64)
+        # A 180-degree turn around any perpendicular axis is valid; choose
+        # the first coordinate axis perpendicular to src deterministically.
+        helper = np.eye(3, dtype=np.float64)[(axis_index(src_up_axis) + 1) % 3]
+        axis = np.cross(src, helper)
+        axis /= np.linalg.norm(axis)
+        return 2.0 * np.outer(axis, axis) - np.eye(3, dtype=np.float64)
+    axis = cross / sine
+    skew = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+    return np.eye(3) + skew * sine + (skew @ skew) * (1.0 - cosine)
+
+
+def rotation_matrix_z(theta: float) -> np.ndarray:
+    c = float(np.cos(theta))
+    s = float(np.sin(theta))
+    return np.array(
+        [
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def align_umeyama(
+    model: np.ndarray,
+    data: np.ndarray,
+    known_scale: bool = False,
+    yaw_only: bool = False,
+    up_axis: str = "z",
+) -> Tuple[float, np.ndarray, np.ndarray]:
+    """Return s, R, t minimizing ||model - (s * R @ data + t)||^2.
+
+    This is the closed-form Umeyama similarity alignment used by ATE-style
+    trajectory metrics. Pass ``known_scale=True`` to fix scale to one.
+    ``yaw_only`` constrains rotation about ``up_axis``; both point sets must
+    already use that up-axis convention. Z remains the API default for
+    compatibility; the evaluation CLIs explicitly default to decoder Y-up.
+    A stationary source uses unit scale and zero yaw. A constrained fit with
+    no positive scale optimum raises ValueError instead of reflecting or
+    collapsing the reconstruction.
+    """
+    model = np.asarray(model, dtype=np.float64)
+    data = np.asarray(data, dtype=np.float64)
+    if model.shape != data.shape or model.ndim != 2 or model.shape[1] != 3:
+        raise ValueError("model and data must both have shape (N, 3).")
+    if len(model) == 0:
+        raise ValueError("Umeyama alignment requires at least one point.")
+    if not np.isfinite(model).all() or not np.isfinite(data).all():
+        raise ValueError("model and data must contain only finite values.")
+
+    n = len(model)
+    mu_model = model.mean(axis=0)
+    mu_data = data.mean(axis=0)
+    model_centered = model - mu_model
+    data_centered = data - mu_data
+
+    covariance = model_centered.T @ data_centered / n
+    sigma2_data = float(np.mean(np.sum(data_centered**2, axis=1)))
+    u, singular_values, vt = np.linalg.svd(covariance)
+
+    w = np.eye(3, dtype=np.float64)
+    if np.linalg.det(u) * np.linalg.det(vt.T) < 0.0:
+        w[2, 2] = -1.0
+
+    if yaw_only:
+        rot_correlation = data_centered.T @ model_centered
+        rotation = rotation_matrix_axis(best_yaw_angle(rot_correlation, up_axis), up_axis)
+    else:
+        rotation = u @ w @ vt
+
+    if known_scale or sigma2_data <= 0.0:
+        scale = 1.0
+    elif yaw_only:
+        rotated = data_centered @ rotation.T
+        scale = float(np.sum(model_centered * rotated) / np.sum(data_centered**2))
+        if scale <= 0.0:
+            raise ValueError("Yaw alignment has no positive scale optimum; check coordinate conventions and trajectories.")
+    else:
+        scale = float(np.trace(np.diag(singular_values) @ w) / sigma2_data)
+    translation = mu_model - scale * rotation @ mu_data
+    return scale, rotation, translation
+
+
+def similarity_transform_umeyama(
+    src: np.ndarray,
+    dst: np.ndarray,
+    known_scale: bool = False,
+    yaw_only: bool = False,
+    up_axis: str = "z",
+) -> np.ndarray:
+    """Return a 4x4 transform mapping src points to dst points."""
+    src = np.asarray(src, dtype=np.float64)
+    dst = np.asarray(dst, dtype=np.float64)
+    if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 3:
+        raise ValueError("src and dst must both have shape (N, 3).")
+    if len(src) == 0:
+        return np.eye(4, dtype=np.float64)
+    scale, rotation, translation = align_umeyama(
+        dst, src, known_scale=known_scale, yaw_only=yaw_only, up_axis=up_axis
+    )
+    transform = np.eye(4, dtype=np.float64)
+    transform[:3, :3] = scale * rotation
+    transform[:3, 3] = translation
+    return transform
+
+
 def sample_from_mesh(
     mesh: trimesh.Trimesh,
     num_samples: Optional[int] = 10000,
@@ -217,7 +363,8 @@ def compute_f_score(
     min_1_to_2, min_2_to_1 = compute_mutual_nearest_distance_for_meshes(mesh1, mesh2, num_samples, metric=metric)
     precision_1 = np.mean((min_1_to_2 < threshold).astype(np.float32))
     precision_2 = np.mean((min_2_to_1 < threshold).astype(np.float32))
-    fscore = 2 * precision_1 * precision_2 / (precision_1 + precision_2)
+    denom = precision_1 + precision_2
+    fscore = 0.0 if denom == 0.0 else 2 * precision_1 * precision_2 / denom
     return fscore
 
 def compute_cd_and_f_score(
@@ -231,7 +378,8 @@ def compute_cd_and_f_score(
     chamfer_dist = np.mean(min_2_to_1) + np.mean(min_1_to_2)
     precision_1 = np.mean((min_1_to_2 < threshold).astype(np.float32))
     precision_2 = np.mean((min_2_to_1 < threshold).astype(np.float32))
-    fscore = 2 * precision_1 * precision_2 / (precision_1 + precision_2)
+    denom = precision_1 + precision_2
+    fscore = 0.0 if denom == 0.0 else 2 * precision_1 * precision_2 / denom
     return chamfer_dist, fscore
 
 def compute_cd_and_f_score_in_training(
@@ -249,7 +397,8 @@ def compute_cd_and_f_score_in_training(
     chamfer_dist = np.mean(min_2_to_1) + np.mean(min_1_to_2)
     precision_1 = np.mean((min_1_to_2 < threshold).astype(np.float32))
     precision_2 = np.mean((min_2_to_1 < threshold).astype(np.float32))
-    fscore = 2 * precision_1 * precision_2 / (precision_1 + precision_2)
+    denom = precision_1 + precision_2
+    fscore = 0.0 if denom == 0.0 else 2 * precision_1 * precision_2 / denom
     return chamfer_dist, fscore
 
 def get_voxel_set(

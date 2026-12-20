@@ -18,9 +18,11 @@ import signal
 import math
 import gc
 import random
+import re
 from datetime import timedelta
 from contextlib import nullcontext
 from packaging import version
+from pathlib import Path
 
 import trimesh
 from PIL import Image
@@ -34,7 +36,11 @@ import torch.nn.functional as tF
 import accelerate
 from accelerate import Accelerator
 from accelerate.logging import get_logger as get_accelerate_logger
-from accelerate import DataLoaderConfiguration, DeepSpeedPlugin, InitProcessGroupKwargs
+from accelerate.utils import GradientAccumulationPlugin
+from accelerate import (
+    DataLoaderConfiguration, DeepSpeedPlugin,
+    InitProcessGroupKwargs,
+)
 from diffusers.training_utils import (
     compute_density_for_timestep_sampling,
     compute_loss_weighting_for_sd3
@@ -48,6 +54,11 @@ from src.schedulers import RectifiedFlowScheduler
 from src.models.autoencoders import TripoSGVAEModel
 from src.models.transformers import PartFrameCrafterDiTModel
 from src.pipelines.pipeline_partcrafter import PartCrafterPipeline, FourDCrafterPipeline
+from src.utils.inference_matrix_training import prepare_matrix_training
+from src.utils.training_routes import resolve_df_modes
+from src.utils.training_tracking import TrainingTracker
+from src.utils.gradient_interference import probe_loss_gradients
+from src.utils.inference_utils import resolve_mix_cutoff_steps
 
 # Datasets: 3D parts and 4D frames (frames-as-parts)
 from src.datasets.objaverse_part import (
@@ -88,48 +99,45 @@ from src.models.attention_processor import (
     TripoSGAttnProcessor2_0,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HUMOTO_PHYSICS_DATASET_JSON = os.environ.get(
+    "HUMOTO_PHYSICS_DATASET_JSON",
+    str(REPO_ROOT / "dataset_json" / "humoto.json"),
+)
+
 
 class ValidationSampleTimeout(RuntimeError):
     pass
 
 
-class LayoutPoseAuxiliaryHead(nn.Module):
-    def __init__(self, in_channels: int, hidden_dim: int = 256, out_dim: int = 6):
+class RepresentationAlignmentProjector(nn.Module):
+    def __init__(
+        self,
+        block_ids: list[int],
+        hidden_dim: int,
+        target_dim: int,
+        projector_hidden_dim: int = 1024,
+    ):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.LayerNorm(in_channels),
-            nn.Linear(in_channels, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, out_dim),
-        )
+        self.block_ids = [int(block_id) for block_id in block_ids]
+        self.projectors = nn.ModuleDict({
+            str(block_id): nn.Sequential(
+                nn.LayerNorm(hidden_dim),
+                nn.Linear(hidden_dim, projector_hidden_dim),
+                nn.SiLU(),
+                nn.Linear(projector_hidden_dim, target_dim),
+            )
+            for block_id in self.block_ids
+        })
 
-    def forward(self, latent_tokens: torch.Tensor) -> torch.Tensor:
-        pooled = latent_tokens.float().mean(dim=1)
-        return self.net(pooled)
-
-
-class RoomLayoutAuxiliaryHead(nn.Module):
-    def __init__(self, in_channels: int, hidden_dim: int = 256, out_dim: int = 12):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.LayerNorm(in_channels),
-            nn.Linear(in_channels, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, out_dim),
-        )
-
-    def forward(self, latent_tokens: torch.Tensor, num_parts: torch.Tensor) -> torch.Tensor:
-        pooled_objects = []
-        ptr = 0
-        for count_tensor in num_parts.detach().cpu():
-            count = int(count_tensor.item())
-            if count <= 0:
+    def forward(self, features: dict[int, torch.Tensor]) -> dict[int, torch.Tensor]:
+        projected: dict[int, torch.Tensor] = {}
+        for block_id in self.block_ids:
+            feature = features.get(block_id)
+            if feature is None:
                 continue
-            pooled_objects.append(latent_tokens[ptr:ptr + count].float().mean(dim=(0, 1)))
-            ptr += count
-        if not pooled_objects:
-            return latent_tokens.new_zeros((0, 12), dtype=torch.float32)
-        return self.net(torch.stack(pooled_objects, dim=0))
+            projected[block_id] = self.projectors[str(block_id)](feature.float())
+        return projected
 
 
 def _checkpoint_aux_head_path(
@@ -168,218 +176,132 @@ def _load_aux_head_state_if_available(
     logger.info(f"Initialized {name} auxiliary head from {path}\n")
 
 
-_ROOM_METADATA_CACHE: dict[str, Optional[dict]] = {}
-_ROOM_BOUNDS_CACHE: dict[tuple[str, ...], Optional[tuple[list[float], list[float]]]] = {}
-_ROOM_LAYOUT_DEBUG_COUNTS: dict[str, int] = {}
+def _temporal_grid_pairs(
+    num_parts: torch.Tensor,
+    num_frames: torch.Tensor | None,
+    num_spatial_parts: torch.Tensor | None,
+    *,
+    fallback_consecutive: bool,
+    skip_first_spatial_parts: int = 0,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]], int]:
+    pairs: list[tuple[int, int]] = []
+    triples: list[tuple[int, int, int]] = []
+    valid_objects = 0
+    ptr = 0
+    counts = [int(v) for v in num_parts.detach().cpu().tolist()]
+    frame_counts = [int(v) for v in num_frames.detach().cpu().tolist()] if num_frames is not None else []
+    spatial_counts = [int(v) for v in num_spatial_parts.detach().cpu().tolist()] if num_spatial_parts is not None else []
+
+    for obj_idx, count in enumerate(counts):
+        if count <= 1:
+            ptr += count
+            continue
+        frames = frame_counts[obj_idx] if obj_idx < len(frame_counts) else 0
+        spatial = spatial_counts[obj_idx] if obj_idx < len(spatial_counts) else 0
+        if frames > 1 and spatial > 0 and frames * spatial == count:
+            first_spatial = min(max(int(skip_first_spatial_parts), 0), spatial)
+            if first_spatial < spatial:
+                valid_objects += 1
+            for spatial_idx in range(first_spatial, spatial):
+                seq = [ptr + frame_idx * spatial + spatial_idx for frame_idx in range(frames)]
+                pairs.extend((seq[i], seq[i + 1]) for i in range(len(seq) - 1))
+                triples.extend((seq[i], seq[i + 1], seq[i + 2]) for i in range(len(seq) - 2))
+        elif fallback_consecutive:
+            start = ptr + min(max(int(skip_first_spatial_parts), 0), count)
+            if start < ptr + count:
+                valid_objects += 1
+            seq = list(range(start, ptr + count))
+            pairs.extend((seq[i], seq[i + 1]) for i in range(len(seq) - 1))
+            triples.extend((seq[i], seq[i + 1], seq[i + 2]) for i in range(len(seq) - 2))
+        ptr += count
+
+    return pairs, triples, valid_objects
 
 
-def _note_room_layout_debug(reason: str, detail: str = "", limit: int = 8) -> None:
-    count = _ROOM_LAYOUT_DEBUG_COUNTS.get(reason, 0)
-    _ROOM_LAYOUT_DEBUG_COUNTS[reason] = count + 1
-    if count < limit:
-        suffix = f": {detail}" if detail else ""
-        print(f"[layout_pose_aux] {reason}{suffix}", flush=True)
+def _compute_representation_alignment_loss(
+    projected_features: dict[int, torch.Tensor],
+    target_latents: torch.Tensor,
+    num_parts: torch.Tensor,
+    num_frames: torch.Tensor | None,
+    num_spatial_parts: torch.Tensor | None,
+    sigmas: torch.Tensor,
+    *,
+    direct_weight: float,
+    relational_weight: float,
+    sigma_power: float,
+    max_sigma: Optional[float],
+    fallback_consecutive: bool,
+    skip_first_spatial_parts: int = 0,
+    return_loss_components: bool = False,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    if projected_features:
+        ref = next(iter(projected_features.values()))
+        zero = ref.sum() * 0.0
+    else:
+        zero = target_latents.sum() * 0.0
+    terms = {
+        "direct": zero.detach(),
+        "relational": zero.detach(),
+        "weight": zero.detach(),
+        "pairs": torch.tensor(0, device=target_latents.device, dtype=torch.long),
+        "blocks": torch.tensor(len(projected_features), device=target_latents.device, dtype=torch.long),
+    }
+    if return_loss_components:
+        terms.update(weighted_direct=zero, weighted_relational=zero)
+    if not projected_features or (direct_weight <= 0.0 and relational_weight <= 0.0):
+        return zero, terms
 
+    target = tF.normalize(target_latents.detach().float().mean(dim=1), dim=-1, eps=1e-6)
+    sigma_flat = sigmas.reshape(sigmas.shape[0], -1).float().mean(dim=1)
+    sample_weight = (1.0 / (1.0 + sigma_flat.pow(2))).pow(float(sigma_power))
+    if max_sigma is not None and float(max_sigma) > 0.0:
+        sample_weight = sample_weight * (sigma_flat <= float(max_sigma)).to(sample_weight.dtype)
+    terms["weight"] = sample_weight.mean().detach()
 
-def _load_room_metadata(room_geometry: dict) -> Optional[dict]:
-    path = room_geometry.get("geometry_metadata_path") if isinstance(room_geometry, dict) else None
-    if not path:
-        _note_room_layout_debug("missing_geometry_metadata_path")
-        return None
-    if path in _ROOM_METADATA_CACHE:
-        return _ROOM_METADATA_CACHE[path]
-    try:
-        with open(resolve_path(path), "r") as f:
-            metadata = json.load(f)
-    except Exception as exc:
-        _note_room_layout_debug("metadata_load_failed", f"{path} ({type(exc).__name__}: {exc})")
-        metadata = None
-    _ROOM_METADATA_CACHE[path] = metadata
-    return metadata
-
-
-def _metadata_room_extent(metadata: Optional[dict]) -> Optional[list[float]]:
-    if not isinstance(metadata, dict):
-        return None
-    raw_size = metadata.get("room_size")
-    if isinstance(raw_size, (list, tuple)) and len(raw_size) >= 3:
-        try:
-            size = [abs(float(v)) for v in raw_size[:3]]
-        except (TypeError, ValueError):
-            return None
-        if min(size) > 1e-6:
-            return size
-    return None
-
-
-def _mesh_or_scene_bounds(path: str) -> Optional[np.ndarray]:
-    try:
-        geom = trimesh.load(resolve_path(path), process=False)
-        bounds = np.asarray(geom.bounds, dtype=np.float64)
-    except Exception as exc:
-        _note_room_layout_debug("shell_bounds_load_failed", f"{path} ({type(exc).__name__}: {exc})")
-        return None
-    if bounds.shape != (2, 3) or not np.isfinite(bounds).all():
-        return None
-    extent = bounds[1] - bounds[0]
-    if np.max(extent) <= 1e-6:
-        return None
-    return bounds
-
-
-def _room_shell_center_extent(room_geometry: dict) -> Optional[tuple[list[float], list[float]]]:
-    paths = tuple(
-        str(room_geometry.get(key))
-        for key in ("floor_path", "wall_path", "ceiling_path")
-        if isinstance(room_geometry, dict) and room_geometry.get(key)
+    pairs, _, _ = _temporal_grid_pairs(
+        num_parts,
+        num_frames,
+        num_spatial_parts,
+        fallback_consecutive=fallback_consecutive,
+        skip_first_spatial_parts=skip_first_spatial_parts,
     )
-    if not paths:
-        return None
-    if paths in _ROOM_BOUNDS_CACHE:
-        return _ROOM_BOUNDS_CACHE[paths]
+    terms["pairs"] = torch.tensor(len(pairs), device=target_latents.device, dtype=torch.long)
+    pair_idx = None
+    if pairs:
+        pair_idx = torch.tensor(pairs, device=target_latents.device, dtype=torch.long)
 
-    bounds_list = []
-    for path in paths:
-        bounds = _mesh_or_scene_bounds(path)
-        if bounds is not None:
-            bounds_list.append(bounds)
-    if not bounds_list:
-        _ROOM_BOUNDS_CACHE[paths] = None
-        return None
-
-    mins = np.stack([b[0] for b in bounds_list], axis=0).min(axis=0)
-    maxs = np.stack([b[1] for b in bounds_list], axis=0).max(axis=0)
-    extent = np.maximum(maxs - mins, 1e-6)
-    center = 0.5 * (mins + maxs)
-    result = (center.astype(np.float32).tolist(), extent.astype(np.float32).tolist())
-    _ROOM_BOUNDS_CACHE[paths] = result
-    return result
-
-
-def _room_layout_reference(
-    room_geometry: dict,
-    metadata: Optional[dict],
-    obj_center: torch.Tensor,
-    obj_extent: torch.Tensor,
-) -> Optional[tuple[torch.Tensor, torch.Tensor, str]]:
-    shell = _room_shell_center_extent(room_geometry)
-    if shell is not None:
-        center, extent = shell
-        return (
-            torch.tensor(center, device=obj_center.device, dtype=torch.float32),
-            torch.tensor(extent, device=obj_center.device, dtype=torch.float32).clamp_min(1e-6),
-            "shell_bounds",
-        )
-
-    room_extent = _metadata_room_extent(metadata)
-    if room_extent is not None:
-        return (
-            obj_center,
-            torch.tensor(room_extent, device=obj_center.device, dtype=torch.float32).clamp_min(1e-6),
-            "metadata_extent",
-        )
-
-    raw_size = metadata.get("room_size") if isinstance(metadata, dict) else None
-    if raw_size is not None:
-        try:
-            area = abs(float(raw_size))
-        except (TypeError, ValueError):
-            area = 0.0
-        if area > 1e-6:
-            side = math.sqrt(area)
-            extent = torch.tensor([side, max(float(obj_extent[1].item()), 1.0), side], device=obj_center.device)
-            return (obj_center, extent.clamp_min(1e-6), "metadata_area")
-
-    return None
-
-
-def _build_layout_pose_targets(
-    part_surfaces: torch.Tensor,
-    num_parts: torch.Tensor,
-    room_geometries: list[dict],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    xyz = part_surfaces[..., :3].float()
-    part_min = xyz.amin(dim=1)
-    part_max = xyz.amax(dim=1)
-    part_center = 0.5 * (part_min + part_max)
-    part_size = (part_max - part_min).clamp_min(1e-6)
-
-    targets = torch.zeros((xyz.shape[0], 6), device=xyz.device, dtype=torch.float32)
-    valid = torch.zeros((xyz.shape[0],), device=xyz.device, dtype=torch.bool)
-
-    ptr = 0
-    for obj_idx, count_tensor in enumerate(num_parts.detach().cpu()):
-        count = int(count_tensor.item())
-        if count <= 0:
-            continue
-        obj_slice = slice(ptr, ptr + count)
-        obj_min = part_min[obj_slice].amin(dim=0)
-        obj_max = part_max[obj_slice].amax(dim=0)
-        obj_center = 0.5 * (obj_min + obj_max)
-        obj_extent = (obj_max - obj_min).clamp_min(1e-6)
-
-        room_geometry = room_geometries[obj_idx] if obj_idx < len(room_geometries) else {}
-        metadata = _load_room_metadata(room_geometry)
-        reference = _room_layout_reference(room_geometry, metadata, obj_center, obj_extent)
-        if reference is None:
-            _note_room_layout_debug(
-                "room_reference_unavailable",
-                str(room_geometry.get("geometry_metadata_path") if isinstance(room_geometry, dict) else ""),
+    direct_losses = []
+    relational_losses = []
+    for feature in projected_features.values():
+        pred = tF.normalize(feature.float(), dim=-1, eps=1e-6)
+        if pred.shape != target.shape:
+            raise ValueError(
+                f"representation alignment projected feature shape {tuple(pred.shape)} "
+                f"does not match target shape {tuple(target.shape)}"
             )
-            ptr += count
-            continue
-        room_center, room_extent, _source = reference
-        room_extent = torch.maximum(room_extent, obj_extent)
+        if direct_weight > 0.0:
+            per_item = 1.0 - (pred * target).sum(dim=-1)
+            denom = sample_weight.sum().clamp_min(1e-6)
+            direct_losses.append((per_item * sample_weight).sum() / denom)
+        if relational_weight > 0.0 and pair_idx is not None:
+            src_idx, dst_idx = pair_idx[:, 0], pair_idx[:, 1]
+            pred_sim = (pred[src_idx] * pred[dst_idx]).sum(dim=-1)
+            target_sim = (target[src_idx] * target[dst_idx]).sum(dim=-1)
+            pair_weight = 0.5 * (sample_weight[src_idx] + sample_weight[dst_idx])
+            denom = pair_weight.sum().clamp_min(1e-6)
+            relational_losses.append(((pred_sim - target_sim).pow(2) * pair_weight).sum() / denom)
 
-        targets[obj_slice, :3] = (part_center[obj_slice] - room_center) / room_extent
-        targets[obj_slice, 3:] = torch.log(part_size[obj_slice].clamp_min(1e-6))
-        valid[obj_slice] = True
-        ptr += count
-
-    return targets, valid
-
-
-def _build_room_layout_targets(
-    part_surfaces: torch.Tensor,
-    num_parts: torch.Tensor,
-    room_geometries: list[dict],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    xyz = part_surfaces[..., :3].float()
-    part_min = xyz.amin(dim=1)
-    part_max = xyz.amax(dim=1)
-
-    targets = torch.zeros((num_parts.shape[0], 12), device=xyz.device, dtype=torch.float32)
-    valid = torch.zeros((num_parts.shape[0],), device=xyz.device, dtype=torch.bool)
-
-    ptr = 0
-    for obj_idx, count_tensor in enumerate(num_parts.detach().cpu()):
-        count = int(count_tensor.item())
-        if count <= 0:
-            continue
-        obj_slice = slice(ptr, ptr + count)
-        obj_min = part_min[obj_slice].amin(dim=0)
-        obj_max = part_max[obj_slice].amax(dim=0)
-        obj_center = 0.5 * (obj_min + obj_max)
-        obj_extent = (obj_max - obj_min).clamp_min(1e-6)
-
-        room_geometry = room_geometries[obj_idx] if obj_idx < len(room_geometries) else {}
-        metadata = _load_room_metadata(room_geometry)
-        reference = _room_layout_reference(room_geometry, metadata, obj_center, obj_extent)
-        if reference is None:
-            ptr += count
-            continue
-
-        room_center, room_extent, _source = reference
-        room_extent = torch.maximum(room_extent, obj_extent).clamp_min(1e-6)
-        targets[obj_idx, :3] = (room_center - obj_center) / room_extent
-        targets[obj_idx, 3:6] = torch.log(room_extent)
-        targets[obj_idx, 6] = 1.0 if room_geometry.get("floor_path") else 0.0
-        targets[obj_idx, 7] = 1.0 if room_geometry.get("ceiling_path") else 0.0
-        targets[obj_idx, 8:12] = 1.0 if room_geometry.get("wall_path") else 0.0
-        valid[obj_idx] = True
-        ptr += count
-
-    return targets, valid
+    direct_loss = torch.stack(direct_losses).mean() if direct_losses else zero
+    relational_loss = torch.stack(relational_losses).mean() if relational_losses else zero
+    total = float(direct_weight) * direct_loss + float(relational_weight) * relational_loss
+    if return_loss_components:
+        terms.update(
+            weighted_direct=float(direct_weight) * direct_loss,
+            weighted_relational=float(relational_weight) * relational_loss,
+        )
+    terms["direct"] = direct_loss.detach()
+    terms["relational"] = relational_loss.detach()
+    return total, terms
 
 
 def main():
@@ -440,7 +362,7 @@ def main():
     parser.add_argument(
         "--num_workers",
         type=int,
-        default=8,
+        default=0,
         help="The number of processed spawned by the batch provider"
     )
     parser.add_argument(
@@ -451,7 +373,7 @@ def main():
     parser.add_argument(
         "--prefetch_factor",
         type=int,
-        default=4,
+        default=2,
         help="Number of batches each DataLoader worker prefetches. Only used when num_workers > 0."
     )
     parser.add_argument(
@@ -468,7 +390,10 @@ def main():
     parser.add_argument(
         "--dataset_source_root",
         type=str,
-        default="/mnt/mocap_b/work/com4d/datasets",
+        default=os.environ.get(
+            "COM4D_DATASET_SOURCE_ROOT",
+            str(REPO_ROOT.parent / "datasets"),
+        ),
         help="Dataset source root mirrored under --dataset_cache_root."
     )
     parser.add_argument(
@@ -527,10 +452,9 @@ def main():
 
     parser.add_argument(
         "--val_guidance_scales",
-        type=list,
-        nargs="+",
-        default=[7.0],
-        help="CFG scale used for validation"
+        type=str,
+        default="7.0",
+        help="Comma-separated CFG scale(s) used for validation, e.g. 7.0 or 3.0,5.0,7.0"
     )
     parser.add_argument(
         "--val_only_rank0",
@@ -568,19 +492,6 @@ def main():
         default=-1,
         help="Iteration of the pretrained PartFrameCrafterDiTModel checkpoint"
     )
-    parser.add_argument(
-        "--load_layout_pose_aux_head",
-        type=str,
-        default=None,
-        help="Optional layout_pose_aux_head.pt used to initialize the layout/pose auxiliary head",
-    )
-    parser.add_argument(
-        "--load_room_layout_aux_head",
-        type=str,
-        default=None,
-        help="Optional room_layout_aux_head.pt used to initialize the room-layout auxiliary head",
-    )
-
     # Parse the arguments
     args, extras = parser.parse_known_args()
     if args.load_pretrained_model_ckpt is not None and args.load_pretrained_model_ckpt < 0:
@@ -605,7 +516,14 @@ def main():
         "max_gb": args.dataset_cache_max_gb,
     }
 
-    args.val_guidance_scales = [float(x[0]) if isinstance(x, list) else float(x) for x in args.val_guidance_scales]
+    if isinstance(args.val_guidance_scales, str):
+        args.val_guidance_scales = [
+            float(x.strip())
+            for x in args.val_guidance_scales.split(",")
+            if x.strip()
+        ]
+    else:
+        args.val_guidance_scales = [float(x) for x in args.val_guidance_scales]
     if args.max_val_steps > 0: 
         # If enable validation, the max_val_steps must be a multiple of nrow
         # Always keep validation batchsize 1
@@ -651,17 +569,23 @@ def main():
         deepspeed_plugin = None
 
     # Initialize the accelerator
+    if torch.cuda.is_available() and "LOCAL_RANK" in os.environ:
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     ddp_timeout_minutes = int(os.environ.get("COM4D_DDP_TIMEOUT_MINUTES", "180"))
     process_group_kwargs = InitProcessGroupKwargs(timeout=timedelta(minutes=ddp_timeout_minutes))
     accelerator = Accelerator(
         project_dir=exp_dir,
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        gradient_accumulation_plugin=GradientAccumulationPlugin(
+            num_steps=args.gradient_accumulation_steps, sync_with_dataloader=False,
+        ),
         mixed_precision=args.mixed_precision,
         split_batches=False,  # batch size per GPU
         dataloader_config=DataLoaderConfiguration(non_blocking=args.pin_memory),
         deepspeed_plugin=deepspeed_plugin,
         kwargs_handlers=[process_group_kwargs],
     )
+    if torch.cuda.is_available():
+        torch.cuda.set_device(accelerator.local_process_index)
     logger.info(f"Accelerator state:\n{accelerator.state}\n")
     logger.info(
         f"Distributed process group timeout: [{ddp_timeout_minutes}] minutes\n"
@@ -684,9 +608,339 @@ def main():
         cfgs_3d['dataset'] = copy.deepcopy(configs['dataset_3d'])
     if 'dataset_4d' in configs:
         cfgs_4d['dataset'] = copy.deepcopy(configs['dataset_4d'])
+
+    def _train_config_list(value):
+        """Normalize OmegaConf/list/comma-delimited source settings."""
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, ListConfig)):
+            return list(value)
+        text = str(value).strip()
+        if text.startswith("[") and text.endswith("]"):
+            text = text[1:-1]
+        if "," in text:
+            return [item.strip() for item in text.split(",") if item.strip()]
+        return [text]
+
+    # Optional independently weighted 4D sources. Without these settings the
+    # historical dataset_4d.config behavior is preserved exactly.
+    dataset_4d_specs = []
+    dataset_4d_jsons = _train_config_list(configs["train"].get("dataset_4d_jsons", None))
+    dataset_4d_training_ratios = _train_config_list(
+        configs["train"].get("dataset_4d_training_ratios", None)
+    )
+    if dataset_4d_jsons:
+        dataset_4d_probs = _train_config_list(configs["train"].get("dataset_4d_probs", None))
+        if dataset_4d_probs:
+            dataset_4d_probs = [float(prob) for prob in dataset_4d_probs]
+            if len(dataset_4d_probs) != len(dataset_4d_jsons):
+                raise ValueError(
+                    "train.dataset_4d_probs must have the same length as "
+                    "train.dataset_4d_jsons."
+                )
+        else:
+            dataset_4d_probs = [1.0 / len(dataset_4d_jsons)] * len(dataset_4d_jsons)
+        dataset_4d_prob_sum = float(sum(dataset_4d_probs))
+        if dataset_4d_prob_sum <= 0.0 or any(prob < 0.0 for prob in dataset_4d_probs):
+            raise ValueError("train.dataset_4d_probs must be non-negative and sum to a positive value.")
+        dataset_4d_probs = [prob / dataset_4d_prob_sum for prob in dataset_4d_probs]
+        if dataset_4d_training_ratios:
+            if len(dataset_4d_training_ratios) != len(dataset_4d_jsons):
+                raise ValueError(
+                    "train.dataset_4d_training_ratios must have the same length as "
+                    "train.dataset_4d_jsons."
+                )
+            dataset_4d_training_ratios = [float(ratio) for ratio in dataset_4d_training_ratios]
+            if any(not 0.0 <= ratio <= 1.0 for ratio in dataset_4d_training_ratios):
+                raise ValueError("train.dataset_4d_training_ratios values must be in [0, 1].")
+        else:
+            dataset_4d_training_ratios = [
+                float(cfgs_4d["dataset"].get("training_ratio", 0.9))
+            ] * len(dataset_4d_jsons)
+        for dataset_json, source_prob, source_training_ratio in zip(
+            dataset_4d_jsons, dataset_4d_probs, dataset_4d_training_ratios
+        ):
+            dataset_path = Path(str(dataset_json)).expanduser()
+            if not dataset_path.is_file():
+                raise FileNotFoundError(
+                    f"4D dataset JSON does not exist: {dataset_path}. "
+                    "Set train.dataset_4d_jsons to existing manifest files."
+                )
+            source_cfgs_4d = copy.deepcopy(cfgs_4d)
+            source_cfgs_4d["dataset"]["config"] = [str(dataset_path)]
+            source_cfgs_4d["dataset"]["training_ratio"] = source_training_ratio
+            dataset_4d_specs.append({
+                "path": str(dataset_path),
+                "prob": float(source_prob),
+                "training_ratio": source_training_ratio,
+                "configs": source_cfgs_4d,
+            })
+    else:
+        if dataset_4d_training_ratios:
+            raise ValueError(
+                "train.dataset_4d_training_ratios requires train.dataset_4d_jsons."
+            )
+        dataset_4d_specs.append({
+            "path": "combined",
+            "prob": 1.0,
+            "training_ratio": float(cfgs_4d["dataset"].get("training_ratio", 0.9)),
+            "configs": cfgs_4d,
+        })
+    physics_dataset_specs = []
     if 'dataset_physics' in configs:
         cfgs_physics = copy.deepcopy(configs)
         cfgs_physics['dataset'] = copy.deepcopy(configs['dataset_physics'])
+
+        def _config_list(value):
+            if value is None:
+                return []
+            if isinstance(value, (list, tuple, ListConfig)):
+                return list(value)
+            text = str(value).strip()
+            if text.startswith("[") and text.endswith("]"):
+                text = text[1:-1]
+            if "," in text:
+                return [item.strip() for item in text.split(",") if item.strip()]
+            return [text]
+
+        physics_dataset_jsons = _config_list(configs["train"].get("physics_dataset_jsons", None))
+        if not physics_dataset_jsons:
+            physics_dataset_jsons = _config_list(configs["train"].get("physics_dataset_json", HUMOTO_PHYSICS_DATASET_JSON))
+        def _optional_int(value):
+            if value is None:
+                return None
+            text = str(value).strip().lower()
+            if text in {"", "none", "null", "auto"}:
+                return None
+            return int(value)
+
+        def _bool_value(value):
+            if isinstance(value, bool):
+                return value
+            text = str(value).strip().lower()
+            if text in {"1", "true", "yes", "y", "on"}:
+                return True
+            if text in {"0", "false", "no", "n", "off"}:
+                return False
+            raise ValueError(f"Expected a boolean value, got {value!r}")
+
+        physics_dataset_num_spatial_parts = _config_list(configs["train"].get("physics_dataset_num_spatial_parts", None))
+        if physics_dataset_num_spatial_parts:
+            physics_dataset_num_spatial_parts = [_optional_int(num_parts) for num_parts in physics_dataset_num_spatial_parts]
+            if len(physics_dataset_num_spatial_parts) != len(physics_dataset_jsons):
+                raise ValueError(
+                    "train.physics_dataset_num_spatial_parts must have the same length as "
+                    "train.physics_dataset_jsons."
+                )
+        else:
+            physics_dataset_num_spatial_parts = [cfgs_physics['dataset'].get('num_spatial_parts', None)] * len(physics_dataset_jsons)
+
+        physics_dataset_spatiotemporal_grid = _config_list(configs["train"].get("physics_dataset_spatiotemporal_grid", None))
+
+        def _per_source_optional_ints(key, default):
+            values = _config_list(configs["train"].get(key, None))
+            if values:
+                values = [_optional_int(value) for value in values]
+                if len(values) != len(physics_dataset_jsons):
+                    raise ValueError(
+                        f"train.{key} must have the same length as train.physics_dataset_jsons."
+                    )
+                return values
+            return [default] * len(physics_dataset_jsons)
+
+        physics_dataset_min_num_frames = _per_source_optional_ints(
+            "physics_dataset_min_num_frames",
+            cfgs_physics["dataset"].get("min_num_frames", None),
+        )
+        physics_dataset_max_num_frames = _per_source_optional_ints(
+            "physics_dataset_max_num_frames",
+            cfgs_physics["dataset"].get("max_num_frames", None),
+        )
+
+        def _per_source_string_lists(key, default):
+            configured = configs["train"].get(key, None)
+            if configured is None:
+                return [list(default)] * len(physics_dataset_jsons)
+            values = list(configured)
+            if len(values) != len(physics_dataset_jsons):
+                raise ValueError(
+                    f"train.{key} must have the same length as train.physics_dataset_jsons."
+                )
+            normalized = []
+            for value in values:
+                if value is None:
+                    normalized.append([])
+                elif isinstance(value, (list, tuple, ListConfig)):
+                    normalized.append([str(item) for item in value])
+                else:
+                    normalized.append([str(value)])
+            return normalized
+
+        physics_dataset_include_name_prefixes = _per_source_string_lists(
+            "physics_dataset_include_object_name_prefixes",
+            cfgs_physics["dataset"].get("include_object_name_prefixes", []),
+        )
+        physics_dataset_exclude_names = _per_source_string_lists(
+            "physics_dataset_exclude_object_names",
+            cfgs_physics["dataset"].get("exclude_object_names", []),
+        )
+        def _per_source_optional_bools(key, default):
+            values = _config_list(configs["train"].get(key, None))
+            if values:
+                values = [_bool_value(value) if value is not None else None for value in values]
+                if len(values) != len(physics_dataset_jsons):
+                    raise ValueError(
+                        f"train.{key} must have the same length as train.physics_dataset_jsons."
+                    )
+                return values
+            return [default] * len(physics_dataset_jsons)
+
+        def _per_source_optional_strings(key, default):
+            values = _config_list(configs["train"].get(key, None))
+            if values:
+                values = [None if value is None else str(value) for value in values]
+                if len(values) != len(physics_dataset_jsons):
+                    raise ValueError(
+                        f"train.{key} must have the same length as train.physics_dataset_jsons."
+                    )
+                return values
+            return [default] * len(physics_dataset_jsons)
+
+        physics_dataset_use_object_mask_conditioning = _per_source_optional_bools(
+            "physics_dataset_use_object_mask_conditioning",
+            cfgs_physics["dataset"].get("use_object_mask_conditioning", False),
+        )
+        physics_dataset_return_full_frame_conditioning = _per_source_optional_bools(
+            "physics_dataset_return_full_frame_conditioning",
+            cfgs_physics["dataset"].get("return_full_frame_conditioning", False),
+        )
+        physics_dataset_object_mask_conditioning_source = _per_source_optional_strings(
+            "physics_dataset_object_mask_conditioning_source",
+            cfgs_physics["dataset"].get("object_mask_conditioning_source", "visible"),
+        )
+        physics_dataset_object_mask_conditioning_static_mode = _per_source_optional_strings(
+            "physics_dataset_object_mask_conditioning_static_mode",
+            cfgs_physics["dataset"].get("object_mask_conditioning_static_mode", "mask"),
+        )
+        physics_dataset_surface_num_points = _config_list(
+            configs["train"].get("physics_dataset_surface_num_points", None)
+        )
+        if physics_dataset_surface_num_points:
+            physics_dataset_surface_num_points = [int(value) for value in physics_dataset_surface_num_points]
+            if len(physics_dataset_surface_num_points) != len(physics_dataset_jsons):
+                raise ValueError(
+                    "train.physics_dataset_surface_num_points must have the same length as "
+                    "train.physics_dataset_jsons."
+                )
+        else:
+            physics_dataset_surface_num_points = [
+                cfgs_physics['dataset'].get(
+                    'surface_num_points',
+                    configs["train"].get("surface_num_points", 204800),
+                )
+            ] * len(physics_dataset_jsons)
+        if physics_dataset_spatiotemporal_grid:
+            physics_dataset_spatiotemporal_grid = [_bool_value(value) for value in physics_dataset_spatiotemporal_grid]
+            if len(physics_dataset_spatiotemporal_grid) != len(physics_dataset_jsons):
+                raise ValueError(
+                    "train.physics_dataset_spatiotemporal_grid must have the same length as "
+                    "train.physics_dataset_jsons."
+                )
+        else:
+            physics_dataset_spatiotemporal_grid = [True] * len(physics_dataset_jsons)
+
+        physics_dataset_probs = _config_list(configs["train"].get("physics_dataset_probs", None))
+        if physics_dataset_probs:
+            physics_dataset_probs = [float(prob) for prob in physics_dataset_probs]
+            if len(physics_dataset_probs) != len(physics_dataset_jsons):
+                raise ValueError(
+                    "train.physics_dataset_probs must have the same length as "
+                    "train.physics_dataset_jsons."
+                )
+        else:
+            physics_dataset_probs = [1.0 / len(physics_dataset_jsons)] * len(physics_dataset_jsons)
+        prob_sum = float(sum(physics_dataset_probs))
+        if prob_sum <= 0.0:
+            raise ValueError("train.physics_dataset_probs must sum to a positive value.")
+        physics_dataset_probs = [float(prob) / prob_sum for prob in physics_dataset_probs]
+
+        for source_idx, (
+            physics_dataset_json,
+            source_prob,
+            source_surface_num_points,
+            source_num_spatial_parts,
+            source_spatiotemporal_grid,
+            source_include_name_prefixes,
+            source_exclude_names,
+            source_min_num_frames,
+            source_max_num_frames,
+            source_use_object_mask_conditioning,
+            source_return_full_frame_conditioning,
+            source_object_mask_conditioning_source,
+            source_object_mask_conditioning_static_mode,
+        ) in enumerate(
+            zip(
+                physics_dataset_jsons,
+                physics_dataset_probs,
+                physics_dataset_surface_num_points,
+                physics_dataset_num_spatial_parts,
+                physics_dataset_spatiotemporal_grid,
+                physics_dataset_include_name_prefixes,
+                physics_dataset_exclude_names,
+                physics_dataset_min_num_frames,
+                physics_dataset_max_num_frames,
+                physics_dataset_use_object_mask_conditioning,
+                physics_dataset_return_full_frame_conditioning,
+                physics_dataset_object_mask_conditioning_source,
+                physics_dataset_object_mask_conditioning_static_mode,
+            )
+        ):
+            physics_dataset_path = Path(str(physics_dataset_json)).expanduser()
+            if not physics_dataset_path.is_file():
+                raise FileNotFoundError(
+                    f"Physics dataset JSON does not exist: {physics_dataset_path}. "
+                    "Set train.physics_dataset_json or train.physics_dataset_jsons to existing dataset_json/*.json files."
+                )
+            source_cfgs_physics = copy.deepcopy(cfgs_physics)
+            source_cfgs_physics['dataset']['surface_num_points'] = int(source_surface_num_points)
+            source_cfgs_physics['dataset']['config'] = [str(physics_dataset_path)]
+            source_cfgs_physics['dataset']['spatiotemporal_grid'] = bool(source_spatiotemporal_grid)
+            source_cfgs_physics['dataset']['include_object_name_prefixes'] = source_include_name_prefixes
+            source_cfgs_physics['dataset']['exclude_object_names'] = source_exclude_names
+            source_cfgs_physics['dataset']['use_object_mask_conditioning'] = bool(source_use_object_mask_conditioning)
+            source_cfgs_physics['dataset']['return_full_frame_conditioning'] = bool(source_return_full_frame_conditioning)
+            if source_object_mask_conditioning_source is not None:
+                source_cfgs_physics['dataset']['object_mask_conditioning_source'] = source_object_mask_conditioning_source
+            if source_object_mask_conditioning_static_mode is not None:
+                source_cfgs_physics['dataset']['object_mask_conditioning_static_mode'] = source_object_mask_conditioning_static_mode
+            if source_min_num_frames is not None:
+                source_cfgs_physics['dataset']['min_num_frames'] = int(source_min_num_frames)
+            if source_max_num_frames is not None:
+                source_cfgs_physics['dataset']['max_num_frames'] = int(source_max_num_frames)
+            if source_spatiotemporal_grid:
+                if source_num_spatial_parts is not None:
+                    source_cfgs_physics['dataset']['num_spatial_parts'] = int(source_num_spatial_parts)
+                else:
+                    source_cfgs_physics['dataset'].pop('num_spatial_parts', None)
+            else:
+                source_cfgs_physics['dataset'].pop('num_spatial_parts', None)
+            physics_dataset_specs.append(
+                {
+                    "index": source_idx,
+                    "path": str(physics_dataset_path),
+                    "prob": float(source_prob),
+                    "spatiotemporal_grid": bool(source_spatiotemporal_grid),
+                    "num_spatial_parts": source_num_spatial_parts,
+                    "configs": source_cfgs_physics,
+                    "surface_num_points": int(source_surface_num_points),
+                    "min_num_frames": source_min_num_frames,
+                    "max_num_frames": source_max_num_frames,
+                    "use_object_mask_conditioning": bool(source_use_object_mask_conditioning),
+                    "return_full_frame_conditioning": bool(source_return_full_frame_conditioning),
+                    "object_mask_conditioning_source": source_object_mask_conditioning_source,
+                    "object_mask_conditioning_static_mode": source_object_mask_conditioning_static_mode,
+                }
+            )
 
     loader_kwargs = {}
     if args.num_workers > 0:
@@ -747,25 +1001,37 @@ def main():
     )
 
     # Train/Val: 4D (frames as parts)
-    train_dataset_4d = BatchedObjaversePartDataset4D(
-        configs=cfgs_4d,
-        batch_size=configs["train"]["batch_size_per_gpu"],
-        is_main_process=accelerator.is_main_process,
-        shuffle=True,
-        training=True,
-    )
+    train_datasets_4d = []
+    train_loaders_4d = []
+    for spec in dataset_4d_specs:
+        source_dataset_4d = BatchedObjaversePartDataset4D(
+            configs=spec["configs"],
+            batch_size=configs["train"]["batch_size_per_gpu"],
+            is_main_process=accelerator.is_main_process,
+            shuffle=True,
+            training=True,
+        )
+        source_loader_4d = MultiEpochsDataLoader(
+            source_dataset_4d,
+            batch_size=configs["train"]["batch_size_per_gpu"],
+            num_workers=args.num_workers,
+            drop_last=True,
+            pin_memory=args.pin_memory,
+            collate_fn=source_dataset_4d.collate_fn,
+            **loader_kwargs,
+        )
+        if len(source_dataset_4d) == 0 or len(source_loader_4d) == 0:
+            raise RuntimeError(
+                "Weighted 4D data mixing produced an empty source. "
+                f"source={spec['path']}. Check its manifest and batch-size settings."
+            )
+        train_datasets_4d.append(source_dataset_4d)
+        train_loaders_4d.append(source_loader_4d)
+    train_dataset_4d = train_datasets_4d[0]
+    train_loader_4d = train_loaders_4d[0]
     val_dataset_4d = ObjaversePartDataset4D(
         configs=cfgs_4d,
         training=False
-    )
-    train_loader_4d = MultiEpochsDataLoader(
-        train_dataset_4d,
-        batch_size=configs["train"]["batch_size_per_gpu"],
-        num_workers=args.num_workers,
-        drop_last=True,
-        pin_memory=args.pin_memory,
-        collate_fn=train_dataset_4d.collate_fn,
-        **loader_kwargs,
     )
     val_loader_4d = MultiEpochsDataLoader(
         val_dataset_4d,
@@ -787,30 +1053,37 @@ def main():
 
     train_dataset_physics = None
     train_loader_physics = None
+    train_datasets_physics = []
+    train_loaders_physics = []
     physics_data_prob = float(configs["train"].get("physics_data_prob", 0.0))
-    if cfgs_physics is not None and physics_data_prob > 0.0:
-        train_dataset_physics = BatchedObjaversePartDataset4D(
-            configs=cfgs_physics,
-            batch_size=configs["train"]["batch_size_per_gpu"],
-            is_main_process=accelerator.is_main_process,
-            shuffle=True,
-            training=True,
-        )
-        train_loader_physics = MultiEpochsDataLoader(
-            train_dataset_physics,
-            batch_size=configs["train"]["batch_size_per_gpu"],
-            num_workers=args.num_workers,
-            drop_last=True,
-            pin_memory=args.pin_memory,
-            collate_fn=train_dataset_physics.collate_fn,
-            **loader_kwargs,
-        )
-        if len(train_dataset_physics) == 0 or len(train_loader_physics) == 0:
-            raise RuntimeError(
-                "Physics data mixing is enabled, but the batched physics dataset is empty. "
-                "Generate more physics sequences, lower train.batch_size_per_gpu, or lower "
-                "dataset_physics.min_num_parts/max_num_parts."
+    if physics_dataset_specs and physics_data_prob > 0.0:
+        for spec in physics_dataset_specs:
+            train_dataset_physics_source = BatchedObjaversePartDataset4D(
+                configs=spec["configs"],
+                batch_size=configs["train"]["batch_size_per_gpu"],
+                is_main_process=accelerator.is_main_process,
+                shuffle=True,
+                training=True,
             )
+            train_loader_physics_source = MultiEpochsDataLoader(
+                train_dataset_physics_source,
+                batch_size=configs["train"]["batch_size_per_gpu"],
+                num_workers=args.num_workers,
+                drop_last=True,
+                pin_memory=args.pin_memory,
+                collate_fn=train_dataset_physics_source.collate_fn,
+                **loader_kwargs,
+            )
+            if len(train_dataset_physics_source) == 0 or len(train_loader_physics_source) == 0:
+                raise RuntimeError(
+                    "Physics data mixing is enabled, but a batched physics dataset is empty. "
+                    f"source={spec['path']}. Generate more physics sequences, lower "
+                    "train.batch_size_per_gpu, or lower dataset_physics.min_num_parts/max_num_parts."
+                )
+            train_datasets_physics.append(train_dataset_physics_source)
+            train_loaders_physics.append(train_loader_physics_source)
+        train_dataset_physics = train_datasets_physics[0] if train_datasets_physics else None
+        train_loader_physics = train_loaders_physics[0] if train_loaders_physics else None
 
     objaverse_dataset_configs = copy.deepcopy(configs)
     objaverse_dataset_configs['dataset'] = configs['dataset_objaverse']
@@ -833,24 +1106,40 @@ def main():
 
     cache_prewarm_streams = [
         ("3d", train_dataset_3d),
-        ("4d", train_dataset_4d),
         ("objaverse", objaverse_dataset),
     ]
-    if train_dataset_physics is not None:
-        cache_prewarm_streams.append(("physics", train_dataset_physics))
+    for spec, dataset in zip(dataset_4d_specs, train_datasets_4d):
+        cache_prewarm_streams.append((f"4d:{Path(spec['path']).stem}", dataset))
+    for spec, dataset in zip(physics_dataset_specs, train_datasets_physics):
+        cache_prewarm_streams.append((f"physics:{Path(spec['path']).stem}", dataset))
     cache_prewarmed = prewarm_dataset_cache_streams(cache_prewarm_streams)
 
     logger.info(
         f"Loaded 3D [{len(train_dataset_3d)}] train / [{len(val_dataset_3d)}] val; "
-        f"4D [{len(train_dataset_4d)}] train / [{len(val_dataset_4d)}] val; "
-        f"Physics [{len(train_dataset_physics) if train_dataset_physics is not None else 0}] train; "
+        f"4D [{sum(len(dataset) for dataset in train_datasets_4d)}] train / [{len(val_dataset_4d)}] val; "
+        f"Physics [{sum(len(dataset) for dataset in train_datasets_physics)}] train; "
         f"Objaverse [{len(objaverse_dataset)}] train\n"
     )
     if accelerator.is_main_process:
+        source_summary_4d = [
+            f"{Path(spec['path']).name}:{spec['prob']:.3f}:train_ratio={spec['training_ratio']:.3f}:len={len(dataset)}"
+            for spec, dataset in zip(dataset_4d_specs, train_datasets_4d)
+        ]
+        logger.info(f"4D dataset sources: {source_summary_4d}\n")
         logger.info(
             f"Physics data mix: prob={physics_data_prob} "
-            f"enabled={train_loader_physics is not None}\n"
+            f"enabled={len(train_loaders_physics) > 0}\n"
         )
+        if physics_dataset_specs:
+            source_summary = [
+                (
+                    f"{Path(spec['path']).name}:{spec['prob']:.3f}:len={len(dataset)}:"
+                    f"grid={spec['spatiotemporal_grid']}:spatial={spec['num_spatial_parts']}:"
+                    f"frames={spec['min_num_frames']}-{spec['max_num_frames']}"
+                )
+                for spec, dataset in zip(physics_dataset_specs, train_datasets_physics)
+            ]
+            logger.info(f"Physics dataset sources: {source_summary}\n")
         logger.info(
             f"Dataset cache: enabled={dataset_cache_enabled} "
             f"source_root={args.dataset_source_root} cache_root={args.dataset_cache_root} "
@@ -874,7 +1163,35 @@ def main():
             f"Single-object regularizer: prob={single_object_reg_prob} with {len(single_object_configs)} Objaverse candidates\n"
         )
 
-    # Compute the effective batch size and scale learning rate
+    # Keep the configured capacity for compatibility; packing may use fewer banks.
+    packing_sources = [("3d", train_dataset_3d), ("single", objaverse_dataset)]
+    packing_sources += [(f"4d:{spec['path']}", dataset) for spec, dataset in zip(dataset_4d_specs, train_datasets_4d)]
+    packing_sources += [(f"physics:{spec['path']}", dataset) for spec, dataset in zip(physics_dataset_specs, train_datasets_physics)]
+    for source_name, dataset in packing_sources:
+        logger.info(f"Packing [{source_name}]: {dataset.packing_stats}")
+    physics_probability = min(1.0, max(0.0, physics_data_prob)) if train_loaders_physics else 0.0
+    single_probability = min(1.0, max(0.0, single_object_reg_prob)) if single_object_configs else 0.0
+    temporal_probability = min(1.0, max(0.0, float(configs["train"].get("prob_4d", 0.5))))
+    mean_4d = sum(spec["prob"] * dataset.packing_stats["mean_banks"] for spec, dataset in zip(dataset_4d_specs, train_datasets_4d))
+    mean_physics = sum(spec["prob"] * dataset.packing_stats["mean_banks"] for spec, dataset in zip(physics_dataset_specs, train_datasets_physics))
+    expected_banks_per_microbatch = (
+        physics_probability * mean_physics
+        + (1.0 - physics_probability) * (
+            single_probability * objaverse_dataset.packing_stats["mean_banks"]
+            + (1.0 - single_probability) * (
+                temporal_probability * mean_4d
+                + (1.0 - temporal_probability) * train_dataset_3d.packing_stats["mean_banks"]
+            )
+        )
+    )
+    configs["train"]["expected_banks_per_microbatch_per_gpu"] = expected_banks_per_microbatch
+    configs["train"]["expected_banks_per_update_per_gpu"] = expected_banks_per_microbatch * args.gradient_accumulation_steps
+    logger.info(
+        f"Expected geometry banks per GPU: microbatch={expected_banks_per_microbatch:.3f}, "
+        f"update={configs['train']['expected_banks_per_update_per_gpu']:.3f}; "
+        "loss remains a mean over targets in each microbatch to preserve source sampling weights."
+    )
+    # Compute the maximum effective batch size and optional legacy LR scaling.
     total_batch_size = configs["train"]["batch_size_per_gpu"] * \
         accelerator.num_processes * args.gradient_accumulation_steps
     configs["train"]["total_batch_size"] = total_batch_size
@@ -966,6 +1283,27 @@ def main():
     enable_dynamic_embedding = configs["model"]["transformer"].get("enable_dynamic_embedding", True)
     enable_static_embedding_per_block = configs["model"]["transformer"].get("enable_static_embedding_per_block", False)
     enable_dynamic_embedding_per_block = configs["model"]["transformer"].get("enable_dynamic_embedding_per_block", False)
+    enable_instance_type_embedding = configs["model"]["transformer"].get("enable_instance_type_embedding", False)
+    enable_motion_type_embedding = configs["model"]["transformer"].get("enable_motion_type_embedding", False)
+    enable_object_id_embedding = configs["model"]["transformer"].get("enable_object_id_embedding", False)
+    max_object_ids = int(configs["model"]["transformer"].get("max_object_ids", 32))
+    mixing_mode = str(configs["model"]["transformer"].get("mixing_mode", "fgst"))
+    explicit_axial_roles_cfg = configs["model"]["transformer"].get("explicit_axial_roles", None)
+    explicit_axial_roles = None
+    if explicit_axial_roles_cfg is not None:
+        explicit_axial_roles = {
+            role: [int(layer) for layer in layers]
+            for role, layers in dict(explicit_axial_roles_cfg).items()
+        }
+    flash_attention_cfg = configs["model"]["transformer"].get("flash_attention", {}) or {}
+    transformer_sdpa_backend = str(flash_attention_cfg.get("backend", "auto")).lower()
+    verify_flash_attention_once = bool(flash_attention_cfg.get("verify_once", False))
+    valid_sdpa_backends = {"auto", "flash", "mem_efficient", "math"}
+    if transformer_sdpa_backend not in valid_sdpa_backends:
+        raise ValueError(
+            "model.transformer.flash_attention.backend must be one of "
+            f"{sorted(valid_sdpa_backends)}, got {transformer_sdpa_backend!r}."
+        )
     # Separate spatial and temporal global-attn block ids; fallback to global_attn_block_ids
     spatial_global_attn_block_ids = configs["model"]["transformer"].get("spatial_global_attn_block_ids", None)
     if spatial_global_attn_block_ids is not None:
@@ -986,6 +1324,12 @@ def main():
         spatial_global_attn_block_ids = fallback_global_ids or []
     if temporal_global_attn_block_ids is None:
         temporal_global_attn_block_ids = fallback_global_ids or []
+    if explicit_axial_roles is not None:
+        unknown_roles = set(explicit_axial_roles) - {"spatial", "temporal"}
+        if unknown_roles:
+            raise ValueError(f"Unknown explicit axial roles: {sorted(unknown_roles)}")
+        spatial_global_attn_block_ids = list(explicit_axial_roles.get("spatial", []))
+        temporal_global_attn_block_ids = list(explicit_axial_roles.get("temporal", []))
     transformer_init_source = "unknown"
     if args.from_scratch:
         transformer_init_source = (
@@ -1004,12 +1348,18 @@ def main():
             enable_dynamic_embedding=enable_dynamic_embedding,
             enable_static_embedding_per_block=enable_static_embedding_per_block,
             enable_dynamic_embedding_per_block=enable_dynamic_embedding_per_block,
+            enable_instance_type_embedding=enable_instance_type_embedding,
+            enable_object_id_embedding=enable_object_id_embedding,
+            max_object_ids=max_object_ids,
             enable_local_cross_attn=enable_local_cross_attn,
             enable_global_cross_attn=enable_global_cross_attn,
             global_attn_block_ids=spatial_global_attn_block_ids,
             spatial_global_attn_block_ids=spatial_global_attn_block_ids,
             temporal_global_attn_block_ids=temporal_global_attn_block_ids,
+            explicit_axial_roles=explicit_axial_roles,
             global_attn_block_id_range=None,
+            mixing_mode=mixing_mode,
+            enable_motion_type_embedding=enable_motion_type_embedding,
         )
     elif args.load_pretrained_model is None or args.load_pretrained_model_ckpt is None:
         direct_pretrained_dir = None
@@ -1040,10 +1390,18 @@ def main():
                 enable_dynamic_embedding=enable_dynamic_embedding,
                 enable_static_embedding_per_block=enable_static_embedding_per_block,
                 enable_dynamic_embedding_per_block=enable_dynamic_embedding_per_block,
-                enable_local_cross_attn=enable_local_cross_attn,
+                enable_instance_type_embedding=enable_instance_type_embedding,
+                enable_object_id_embedding=enable_object_id_embedding,
+                max_object_ids=max_object_ids,
+                            enable_local_cross_attn=enable_local_cross_attn,
                 enable_global_cross_attn=enable_global_cross_attn,
                 global_attn_block_ids=spatial_global_attn_block_ids,
+                spatial_global_attn_block_ids=spatial_global_attn_block_ids,
+                temporal_global_attn_block_ids=temporal_global_attn_block_ids,
+                explicit_axial_roles=explicit_axial_roles,
                 global_attn_block_id_range=None,
+                mixing_mode=mixing_mode,
+                enable_motion_type_embedding=enable_motion_type_embedding,
             )
         else:
             if args.load_pretrained_model is not None and args.load_pretrained_model_ckpt is None:
@@ -1068,10 +1426,18 @@ def main():
                 enable_dynamic_embedding=enable_dynamic_embedding,
                 enable_static_embedding_per_block=enable_static_embedding_per_block,
                 enable_dynamic_embedding_per_block=enable_dynamic_embedding_per_block,
-                enable_local_cross_attn=enable_local_cross_attn,
+                enable_instance_type_embedding=enable_instance_type_embedding,
+                enable_object_id_embedding=enable_object_id_embedding,
+                max_object_ids=max_object_ids,
+                            enable_local_cross_attn=enable_local_cross_attn,
                 enable_global_cross_attn=enable_global_cross_attn,
                 global_attn_block_ids=spatial_global_attn_block_ids,
+                spatial_global_attn_block_ids=spatial_global_attn_block_ids,
+                temporal_global_attn_block_ids=temporal_global_attn_block_ids,
+                explicit_axial_roles=explicit_axial_roles,
                 global_attn_block_id_range=None,
+                mixing_mode=mixing_mode,
+                enable_motion_type_embedding=enable_motion_type_embedding,
             )
     else:
         transformer_init_source = f"checkpoint_ema:{args.load_pretrained_model}:{args.load_pretrained_model_ckpt:06d}"
@@ -1096,10 +1462,28 @@ def main():
             enable_dynamic_embedding=enable_dynamic_embedding,
             enable_static_embedding_per_block=enable_static_embedding_per_block,
             enable_dynamic_embedding_per_block=enable_dynamic_embedding_per_block,
+            enable_instance_type_embedding=enable_instance_type_embedding,
+            enable_object_id_embedding=enable_object_id_embedding,
+            max_object_ids=max_object_ids,
             enable_local_cross_attn=enable_local_cross_attn,
             enable_global_cross_attn=enable_global_cross_attn,
             global_attn_block_ids=spatial_global_attn_block_ids,
+            spatial_global_attn_block_ids=spatial_global_attn_block_ids,
+            temporal_global_attn_block_ids=temporal_global_attn_block_ids,
+            explicit_axial_roles=explicit_axial_roles,
             global_attn_block_id_range=None,
+            mixing_mode=mixing_mode,
+            enable_motion_type_embedding=enable_motion_type_embedding,
+        )
+    missing_keys = tuple(loading_info.get("missing_keys", ()))
+    missing_motion_type = any(
+        key.startswith("motion_type_embedding.") or ".motion_type_embedding." in key
+        for key in missing_keys
+    )
+    if enable_motion_type_embedding and missing_motion_type:
+        torch.nn.init.normal_(transformer.motion_type_embedding.weight, mean=0.0, std=0.02)
+        logger.info(
+            "Source checkpoint has no motion-type embedding; explicitly initialized it.\n"
         )
     if not args.from_scratch:
         for v in loading_info.values():
@@ -1118,74 +1502,77 @@ def main():
     transformer.enable_dynamic_embedding = enable_dynamic_embedding
     transformer.enable_static_embedding_per_block = enable_static_embedding_per_block
     transformer.enable_dynamic_embedding_per_block = enable_dynamic_embedding_per_block
+    transformer.enable_instance_type_embedding = enable_instance_type_embedding
+    transformer.enable_motion_type_embedding = enable_motion_type_embedding
+    transformer.enable_object_id_embedding = enable_object_id_embedding
+    transformer.max_object_ids = max_object_ids
     transformer.enable_local_cross_attn = enable_local_cross_attn
     transformer.enable_global_cross_attn = enable_global_cross_attn
     transformer.spatial_global_attn_block_ids = list(spatial_global_attn_block_ids)
     transformer.temporal_global_attn_block_ids = list(temporal_global_attn_block_ids)
+    transformer.mixing_mode = mixing_mode
 
-    layout_pose_cfg = configs["train"].get("layout_pose_auxiliary", {})
-    if not hasattr(layout_pose_cfg, "get"):
-        layout_pose_cfg = {}
-    layout_pose_aux_enabled = bool(layout_pose_cfg.get("enabled", False))
-    layout_pose_aux_weight = float(layout_pose_cfg.get("weight", 0.0))
-    layout_pose_aux_hidden_dim = int(layout_pose_cfg.get("hidden_dim", 256))
-    layout_pose_aux_head = None
-    if layout_pose_aux_enabled and layout_pose_aux_weight > 0.0:
-        layout_pose_aux_head = LayoutPoseAuxiliaryHead(
-            in_channels=int(transformer.config.in_channels),
-            hidden_dim=layout_pose_aux_hidden_dim,
-            out_dim=6,
+    representation_alignment_cfg = configs["train"].get("representation_alignment", {})
+    if not hasattr(representation_alignment_cfg, "get"):
+        representation_alignment_cfg = {}
+    representation_alignment_enabled = bool(representation_alignment_cfg.get("enabled", False))
+    representation_alignment_modes = set(str(mode) for mode in representation_alignment_cfg.get("modes", ["physics"]))
+    representation_alignment_block_ids = [
+        int(block_id) for block_id in representation_alignment_cfg.get("block_ids", [9, 15])
+    ]
+    representation_alignment_direct_weight = float(representation_alignment_cfg.get("direct_weight", 0.0))
+    representation_alignment_relational_weight = float(representation_alignment_cfg.get("relational_weight", 0.0))
+    representation_alignment_projector_hidden_dim = int(
+        representation_alignment_cfg.get("projector_hidden_dim", 1024)
+    )
+    representation_alignment_sigma_power = float(representation_alignment_cfg.get("sigma_power", 1.0))
+    representation_alignment_max_sigma_cfg = representation_alignment_cfg.get("max_sigma", None)
+    representation_alignment_max_sigma = (
+        None if representation_alignment_max_sigma_cfg is None else float(representation_alignment_max_sigma_cfg)
+    )
+    representation_alignment_fallback_consecutive = bool(
+        representation_alignment_cfg.get("fallback_consecutive", False)
+    )
+    representation_alignment_skip_first_spatial_parts = int(
+        representation_alignment_cfg.get("skip_first_spatial_parts", 0)
+    )
+    representation_alignment_active = representation_alignment_enabled and (
+        representation_alignment_direct_weight > 0.0
+        or representation_alignment_relational_weight > 0.0
+    )
+    representation_alignment_projector = None
+    if representation_alignment_active:
+        representation_alignment_projector = RepresentationAlignmentProjector(
+            block_ids=representation_alignment_block_ids,
+            hidden_dim=int(transformer.inner_dim),
+            target_dim=int(transformer.config.in_channels),
+            projector_hidden_dim=representation_alignment_projector_hidden_dim,
         )
         logger.info(
-            "Layout/pose auxiliary supervision enabled: "
-            f"weight={layout_pose_aux_weight}, hidden_dim={layout_pose_aux_hidden_dim}, "
-            "target=[relative_part_center(3), log_part_size(3)]\n"
+            "Representation alignment enabled: "
+            f"modes={sorted(representation_alignment_modes)}, "
+            f"block_ids={representation_alignment_block_ids}, "
+            f"direct_weight={representation_alignment_direct_weight}, "
+            f"relational_weight={representation_alignment_relational_weight}, "
+            f"sigma_power={representation_alignment_sigma_power}, "
+            f"max_sigma={representation_alignment_max_sigma}.\n"
         )
     elif accelerator.is_main_process:
-        logger.info("Layout/pose auxiliary supervision disabled.\n")
+        logger.info("Representation alignment disabled.\n")
 
-    room_layout_cfg = configs["train"].get("room_layout_auxiliary", {})
-    if not hasattr(room_layout_cfg, "get"):
-        room_layout_cfg = {}
-    room_layout_aux_enabled = bool(room_layout_cfg.get("enabled", False))
-    room_layout_aux_weight = float(room_layout_cfg.get("weight", 0.0))
-    room_layout_aux_hidden_dim = int(room_layout_cfg.get("hidden_dim", 256))
-    room_layout_aux_head = None
-    if room_layout_aux_enabled and room_layout_aux_weight > 0.0:
-        room_layout_aux_head = RoomLayoutAuxiliaryHead(
-            in_channels=int(transformer.config.in_channels),
-            hidden_dim=room_layout_aux_hidden_dim,
-            out_dim=12,
-        )
-        logger.info(
-            "Room-layout auxiliary supervision enabled: "
-            f"weight={room_layout_aux_weight}, hidden_dim={room_layout_aux_hidden_dim}, "
-            "target=[relative_room_center(3), log_room_extent(3), shell_presence(6)]\n"
-        )
-    elif accelerator.is_main_process:
-        logger.info("Room-layout auxiliary supervision disabled.\n")
-
-    layout_pose_aux_init_path = args.load_layout_pose_aux_head or _checkpoint_aux_head_path(
+    representation_alignment_init_path = _checkpoint_aux_head_path(
         args.load_pretrained_model,
         args.load_pretrained_model_ckpt,
-        "layout_pose_aux_head.pt",
+        "representation_alignment_projector.pt",
     )
-    room_layout_aux_init_path = args.load_room_layout_aux_head or _checkpoint_aux_head_path(
-        args.load_pretrained_model,
-        args.load_pretrained_model_ckpt,
-        "room_layout_aux_head.pt",
+    _load_aux_head_state_if_available(
+        representation_alignment_projector,
+        representation_alignment_init_path,
+        "representation-alignment",
+        logger,
     )
-    _load_aux_head_state_if_available(layout_pose_aux_head, layout_pose_aux_init_path, "layout/pose", logger)
-    _load_aux_head_state_if_available(room_layout_aux_head, room_layout_aux_init_path, "room-layout", logger)
 
-    freeze_transformer_value = configs["train"].get("freeze_transformer", False)
-    if isinstance(freeze_transformer_value, str):
-        freeze_transformer = freeze_transformer_value.strip().lower() in {"1", "true", "yes", "y", "on"}
-    else:
-        freeze_transformer = bool(freeze_transformer_value)
-    use_ema_for_transformer = bool(args.use_ema and not freeze_transformer)
-    if args.use_ema and freeze_transformer and accelerator.is_main_process:
-        logger.info("Transformer EMA disabled because train.freeze_transformer=true.\n")
+    use_ema_for_transformer = bool(args.use_ema)
 
     noise_scheduler = RectifiedFlowScheduler.from_pretrained(
         configs["model"]["pretrained_model_name_or_path"],
@@ -1206,23 +1593,7 @@ def main():
     vae.eval()
     image_encoder_dinov2.eval()
 
-    trainable_modules = configs["train"].get("trainable_modules", None)
-    if freeze_transformer:
-        transformer.requires_grad_(False)
-        transformer.eval()
-        logger.info("Transformer backbone frozen; training only enabled auxiliary heads/probes.\n")
-    elif trainable_modules is None:
-        transformer.requires_grad_(True)
-    else:
-        trainable_module_names = []
-        transformer.requires_grad_(False)
-        for name, module in transformer.named_modules():
-            for module_name in tuple(trainable_modules.split(",")):
-                if module_name in name:
-                    for params in module.parameters():
-                        params.requires_grad = True
-                    trainable_module_names.append(name)
-        logger.info(f"Trainable parameter names: {trainable_module_names}\n")
+    transformer.requires_grad_(True)
 
     # transformer.enable_xformers_memory_efficient_attention()  # use `tF.scaled_dot_product_attention` instead
 
@@ -1242,6 +1613,8 @@ def main():
 
     attn_map_spatial = _build_attn_processor_map(spatial_global_attn_block_ids)
     attn_map_temporal = _build_attn_processor_map(temporal_global_attn_block_ids)
+    mixed_global_attn_block_ids = sorted(set(spatial_global_attn_block_ids) | set(temporal_global_attn_block_ids))
+    attn_map_mixed = _build_attn_processor_map(mixed_global_attn_block_ids)
 
     def _unwrap_transformer_for_attn() -> PartFrameCrafterDiTModel:
         # Prefer accelerator.unwrap_model (handles DDP/FSDP); otherwise fall back to .module if present.
@@ -1256,6 +1629,9 @@ def main():
             # set_attn_processor mutates the dict (pops entries); pass a fresh copy
             base_transformer.set_attn_processor(attn_map_spatial.copy())
             base_transformer.global_attn_block_ids = list(spatial_global_attn_block_ids)
+        elif mode == "physics":
+            base_transformer.set_attn_processor(attn_map_mixed.copy())
+            base_transformer.global_attn_block_ids = list(mixed_global_attn_block_ids)
         else:
             base_transformer.set_attn_processor(attn_map_temporal.copy())
             base_transformer.global_attn_block_ids = list(temporal_global_attn_block_ids)
@@ -1272,17 +1648,11 @@ def main():
                 for i, model in enumerate(models):
                     unwrapped = accelerator.unwrap_model(model)
                     if isinstance(unwrapped, PartFrameCrafterDiTModel):
-                        if not freeze_transformer:
-                            unwrapped.save_pretrained(os.path.join(output_dir, "transformer"))
-                    elif isinstance(unwrapped, LayoutPoseAuxiliaryHead):
+                        unwrapped.save_pretrained(os.path.join(output_dir, "transformer"))
+                    elif isinstance(unwrapped, RepresentationAlignmentProjector):
                         torch.save(
                             unwrapped.state_dict(),
-                            os.path.join(output_dir, "layout_pose_aux_head.pt"),
-                        )
-                    elif isinstance(unwrapped, RoomLayoutAuxiliaryHead):
-                        torch.save(
-                            unwrapped.state_dict(),
-                            os.path.join(output_dir, "room_layout_aux_head.pt"),
+                            os.path.join(output_dir, "representation_alignment_projector.pt"),
                         )
                     else:
                         save_pretrained = getattr(unwrapped, "save_pretrained", None)
@@ -1307,16 +1677,33 @@ def main():
                 if isinstance(unwrapped, PartFrameCrafterDiTModel):
                     transformer_dir = os.path.join(input_dir, "transformer")
                     if os.path.isdir(transformer_dir):
-                        load_model = PartFrameCrafterDiTModel.from_pretrained(input_dir, subfolder="transformer")
+                        load_model = PartFrameCrafterDiTModel.from_pretrained(
+                            input_dir,
+                            subfolder="transformer",
+                            enable_part_embedding=enable_part_embedding,
+                            enable_frame_embedding=enable_frame_embedding,
+                            enable_static_embedding=enable_static_embedding,
+                            enable_dynamic_embedding=enable_dynamic_embedding,
+                            enable_static_embedding_per_block=enable_static_embedding_per_block,
+                            enable_dynamic_embedding_per_block=enable_dynamic_embedding_per_block,
+                            enable_instance_type_embedding=enable_instance_type_embedding,
+                            enable_object_id_embedding=enable_object_id_embedding,
+                            max_object_ids=max_object_ids,
+                                                                            enable_local_cross_attn=enable_local_cross_attn,
+                            enable_global_cross_attn=enable_global_cross_attn,
+                            global_attn_block_ids=spatial_global_attn_block_ids,
+                            spatial_global_attn_block_ids=spatial_global_attn_block_ids,
+                            temporal_global_attn_block_ids=temporal_global_attn_block_ids,
+                            explicit_axial_roles=explicit_axial_roles,
+                            global_attn_block_id_range=None,
+                            mixing_mode=mixing_mode,
+                            enable_motion_type_embedding=enable_motion_type_embedding,
+                        )
                         model.register_to_config(**load_model.config)
                         model.load_state_dict(load_model.state_dict())
                         del load_model
-                elif isinstance(unwrapped, LayoutPoseAuxiliaryHead):
-                    aux_path = os.path.join(input_dir, "layout_pose_aux_head.pt")
-                    if os.path.exists(aux_path):
-                        model.load_state_dict(torch.load(aux_path, map_location="cpu"))
-                elif isinstance(unwrapped, RoomLayoutAuxiliaryHead):
-                    aux_path = os.path.join(input_dir, "room_layout_aux_head.pt")
+                elif isinstance(unwrapped, RepresentationAlignmentProjector):
+                    aux_path = os.path.join(input_dir, "representation_alignment_projector.pt")
                     if os.path.exists(aux_path):
                         model.load_state_dict(torch.load(aux_path, map_location="cpu"))
                 else:
@@ -1326,54 +1713,28 @@ def main():
         accelerator.register_save_state_pre_hook(save_model_hook)
         accelerator.register_load_state_pre_hook(load_model_hook)
 
-    if configs["train"]["grad_checkpoint"] and not freeze_transformer:
+    if configs["train"]["grad_checkpoint"]:
         transformer.enable_gradient_checkpointing()
 
     # Initialize the optimizer and learning rate scheduler
     logger.info("Initializing the optimizer and learning rate scheduler...\n")
-    name_lr_mult = configs["train"].get("name_lr_mult", None)
-    lr_mult = configs["train"].get("lr_mult", 1.0)
-    params, params_lr_mult, names_lr_mult = [], [], []
-    for name, param in transformer.named_parameters():
-        if not param.requires_grad:
-            continue
-        if name_lr_mult is not None:
-            matched_lr_mult = False
-            for k in name_lr_mult.split(","):
-                if k in name:
-                    params_lr_mult.append(param)
-                    names_lr_mult.append(name)
-                    matched_lr_mult = True
-                    break
-            if not matched_lr_mult:
-                params.append(param)
-        else:
-            params.append(param)
+    params = [param for param in transformer.parameters() if param.requires_grad]
 
-    if layout_pose_aux_head is not None:
-        aux_params = [param for param in layout_pose_aux_head.parameters() if param.requires_grad]
-        if aux_params:
-            params.extend(aux_params)
-    if room_layout_aux_head is not None:
-        aux_params = [param for param in room_layout_aux_head.parameters() if param.requires_grad]
+    if representation_alignment_projector is not None:
+        aux_params = [param for param in representation_alignment_projector.parameters() if param.requires_grad]
         if aux_params:
             params.extend(aux_params)
 
-    total_trainable_tensors = len(params) + len(params_lr_mult)
+    total_trainable_tensors = len(params)
     if total_trainable_tensors == 0:
         raise RuntimeError(
             "No trainable parameters were found before optimizer creation. "
             "This would make DDP fail because one or more ranks present zero trainable tensors."
         )
     optimizer = get_optimizer(
-        params=[
-            {"params": params, "lr": configs["optimizer"]["lr"]},
-            {"params": params_lr_mult, "lr": configs["optimizer"]["lr"] * lr_mult}
-        ],
+        params=[{"params": params, "lr": configs["optimizer"]["lr"]}],
         **configs["optimizer"]
     )
-    if name_lr_mult is not None:
-        logger.info(f"Learning rate x [{lr_mult}] parameter names: {names_lr_mult}\n")
 
     def _summarize_model(module: torch.nn.Module) -> Dict[str, Any]:
         param_tensors = 0
@@ -1430,7 +1791,7 @@ def main():
         flush=True,
     )
 
-    if (model_debug["trainable_tensors"] == 0 and not freeze_transformer) or optimizer_debug["opt_param_tensors"] == 0:
+    if model_debug["trainable_tensors"] == 0 or optimizer_debug["opt_param_tensors"] == 0:
         raise RuntimeError(
             "Detected an empty trainable model or optimizer parameter list before accelerator.prepare(). "
             f"Rank {accelerator.process_index} summary: model={model_debug}, optimizer={optimizer_debug}"
@@ -1438,9 +1799,9 @@ def main():
 
     # Derive total steps; prefer existing value in configs if provided
     if "total_steps" not in configs["lr_scheduler"] or int(configs["lr_scheduler"]["total_steps"]) <= 0:
-        loader_lengths = [len(train_loader_3d), len(train_loader_4d)]
-        if train_loader_physics is not None:
-            loader_lengths.append(len(train_loader_physics))
+        loader_lengths = [len(train_loader_3d)]
+        loader_lengths.extend(len(loader) for loader in train_loaders_4d)
+        loader_lengths.extend(len(loader) for loader in train_loaders_physics)
         approx_len = max(1, max(loader_lengths))
         configs["lr_scheduler"]["total_steps"] = configs["train"]["epochs"] * math.ceil(
             approx_len // max(1, accelerator.num_processes) / max(1, args.gradient_accumulation_steps)
@@ -1470,12 +1831,10 @@ def main():
         random_val_loader_3d,
         random_val_loader_4d,
     ]
-    if train_loader_physics is not None:
-        prepare_items.append(train_loader_physics)
-    if layout_pose_aux_head is not None:
-        prepare_items.append(layout_pose_aux_head)
-    if room_layout_aux_head is not None:
-        prepare_items.append(room_layout_aux_head)
+    prepare_items.extend(train_loaders_4d[1:])
+    prepare_items.extend(train_loaders_physics)
+    if representation_alignment_projector is not None:
+        prepare_items.append(representation_alignment_projector)
     prepared_items = accelerator.prepare(*prepare_items)
     (
         transformer,
@@ -1489,14 +1848,18 @@ def main():
         random_val_loader_4d,
         *optional_prepared_loaders,
     ) = prepared_items
-    if train_loader_physics is not None:
-        train_loader_physics = optional_prepared_loaders[0]
-        optional_prepared_loaders = optional_prepared_loaders[1:]
-    if layout_pose_aux_head is not None:
-        layout_pose_aux_head = optional_prepared_loaders[0]
-        optional_prepared_loaders = optional_prepared_loaders[1:]
-    if room_layout_aux_head is not None:
-        room_layout_aux_head = optional_prepared_loaders[0]
+    if len(train_loaders_4d) > 1:
+        extra_4d_count = len(train_loaders_4d) - 1
+        train_loaders_4d = [train_loader_4d] + list(optional_prepared_loaders[:extra_4d_count])
+        optional_prepared_loaders = optional_prepared_loaders[extra_4d_count:]
+    else:
+        train_loaders_4d = [train_loader_4d]
+    if train_loaders_physics:
+        train_loaders_physics = list(optional_prepared_loaders[:len(train_loaders_physics)])
+        train_loader_physics = train_loaders_physics[0]
+        optional_prepared_loaders = optional_prepared_loaders[len(train_loaders_physics):]
+    if representation_alignment_projector is not None:
+        representation_alignment_projector = optional_prepared_loaders[0]
     print(
         f"[DEBUG prepare done] rank={accelerator.process_index} "
         f"elapsed={time.perf_counter() - prepare_start_time:.2f}s",
@@ -1514,8 +1877,15 @@ def main():
     elif accelerator.mixed_precision == "bf16":
         weight_dtype = torch.bfloat16
 
-    # Move `vae`, frozen image encoder to gpu and cast to `weight_dtype`
-    vae.to(accelerator.device, dtype=weight_dtype)
+    # Cached physics latent runs can keep the frozen VAE on CPU. The physics
+    # dataset supplies latents directly, so no VAE encode is needed per batch.
+    offload_vae_for_latent_cache = bool(
+        configs["train"].get("offload_vae_for_latent_cache", False)
+    )
+    if offload_vae_for_latent_cache:
+        logger.info("Keeping frozen VAE on CPU for cached-latent training.")
+    else:
+        vae.to(accelerator.device, dtype=weight_dtype)
     image_encoder_dinov2.to(accelerator.device, dtype=weight_dtype)
 
     # Training configs after distribution and accumulation setup
@@ -1523,11 +1893,12 @@ def main():
     total_updated_steps = configs["lr_scheduler"]["total_steps"]
     if args.max_train_steps is None:
         args.max_train_steps = total_updated_steps
+    display_total_steps = min(total_updated_steps, int(args.max_train_steps))
     # In mixed setup, allow non-exact divisibility between total steps and epochs
     if accelerator.num_processes > 1 and accelerator.is_main_process:
         print()
     accelerator.wait_for_everyone()
-    logger.info(f"Total batch size: [{total_batch_size}]")
+    logger.info(f"Maximum total batch capacity: [{total_batch_size}] geometry banks")
     logger.info(f"Learning rate: [{configs['optimizer']['lr']}]")
     logger.info(f"Gradient Accumulation steps: [{args.gradient_accumulation_steps}]")
     logger.info(f"Total epochs: [{configs['train']['epochs']}]")
@@ -1558,20 +1929,26 @@ def main():
         save_model_architecture(accelerator.unwrap_model(transformer), exp_dir)
 
     # WandB logger
+    tracker = None
     if accelerator.is_main_process:
+        tracker = TrainingTracker(wandb, logger, Path(exp_dir) / "metrics.jsonl")
         if args.offline_wandb:
             os.environ["WANDB_MODE"] = "offline"
-        wandb.init(
+        tracker.call("init", lambda: wandb.init(
             project=PROJECT_NAME, name=args.tag,
             config=exp_params, dir=exp_dir,
             reinit=True
-        )
+        ))
         # Wandb artifact for logging experiment information
-        arti_exp_info = wandb.Artifact(args.tag, type="exp_info")
-        arti_exp_info.add_file(os.path.join(exp_dir, "params.yaml"))
-        arti_exp_info.add_file(os.path.join(exp_dir, "model.txt"))
-        arti_exp_info.add_file(os.path.join(exp_dir, "log.txt"))  # only save the log before training
-        wandb.log_artifact(arti_exp_info)
+        # Run/display tags may contain '+' or '/', but W&B artifact names may not.
+        artifact_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", args.tag) or "experiment"
+        def log_experiment_artifact():
+            arti_exp_info = wandb.Artifact(artifact_name, type="exp_info")
+            arti_exp_info.add_file(os.path.join(exp_dir, "params.yaml"))
+            arti_exp_info.add_file(os.path.join(exp_dir, "model.txt"))
+            arti_exp_info.add_file(os.path.join(exp_dir, "log.txt"))  # only save the log before training
+            wandb.log_artifact(arti_exp_info)
+        tracker.call("experiment artifact", log_experiment_artifact)
 
     def get_sigmas(timesteps: Tensor, n_dim: int, dtype=torch.float32):
         sigmas = noise_scheduler.sigmas.to(dtype=dtype, device=accelerator.device)
@@ -1593,6 +1970,82 @@ def main():
     df_context_mode = configs["train"].get("df_context_mode", "prefix_k")  # ["prefix_k", "bernoulli_p"]
     df_context_k = int(configs["train"].get("df_context_k", 1))              # used if prefix_k
     df_context_p = float(configs["train"].get("df_context_p", 0.5))          # used if bernoulli_p (prob a token is HISTORY)
+
+    matrix_training_enabled = mixing_mode == "iabt"
+    df_modes = resolve_df_modes(configs["train"], matrix_training_enabled=matrix_training_enabled)
+    if df_enabled:
+        logger.info(f"Diffusion forcing enabled for dataset modes: {sorted(df_modes)}")
+    matrix_training_cfg = dict(configs["train"].get("inference_matrix", {}) or {})
+    matrix_scheduler = None
+    if matrix_training_enabled:
+        for feature in ("enable_motion_type_embedding", "enable_instance_type_embedding", "enable_object_id_embedding", "enable_static_embedding_per_block", "enable_dynamic_embedding_per_block"):
+            if configs["model"]["transformer"].get(feature, False):
+                raise ValueError(f"inference_matrix reuses forward_matrix, which does not support {feature}")
+        if configs["train"]["training_objective"] != "-v":
+            raise ValueError("inference_matrix uses the deployed RectifiedFlowScheduler and requires training_objective=-v")
+        if not configs["train"].get("dual_spatial_full_conditioning", False):
+            raise ValueError("inference_matrix requires train.dual_spatial_full_conditioning=true")
+        for auxiliary in ("representation_alignment",):
+            if (configs["train"].get(auxiliary, {}) or {}).get("enabled", False):
+                raise ValueError(f"inference_matrix does not support train.{auxiliary}")
+        matrix_scheduler = RectifiedFlowScheduler.from_config(noise_scheduler.config)
+        matrix_steps = int(matrix_training_cfg.get("num_inference_steps", 50))
+        if matrix_steps < 1:
+            raise ValueError("inference_matrix.num_inference_steps must be positive")
+        matrix_scheduler.set_timesteps(matrix_steps, device=accelerator.device)
+        matrix_active_mix_steps = resolve_mix_cutoff_steps(
+            matrix_training_cfg.get("dynamic_mix_cutoff", 10), matrix_steps, legacy_inclusive=True,
+        )
+        logger.info(f"Inference-matrix training enabled: {matrix_training_cfg}; static scene/initial anchors are teacher-forced")
+    gradient_interference_cfg = configs["train"].get("gradient_interference", {}) or {}
+    gradient_interference_enabled = bool(gradient_interference_cfg.get("enabled", False))
+    gradient_interference_every_n_steps = int(
+        gradient_interference_cfg.get("every_n_steps", 10)
+    )
+    # Alignment gradients stop at the feature taps: avoid downstream/output
+    # tensors in the default representation probe. Canonical-only defaults stay.
+    default_probe_names = (
+        [f"blocks.{block_id}.norm1.weight" for block_id in sorted({0, *representation_alignment_block_ids})]
+        if representation_alignment_active else [
+            "blocks.0.norm1.weight", "blocks.10.norm1.weight",
+            "blocks.20.norm1.weight", "proj_out.weight",
+        ]
+    )
+    gradient_interference_parameter_names = tuple(
+        str(name) for name in gradient_interference_cfg.get("parameter_names", default_probe_names)
+    )
+    if gradient_interference_every_n_steps < 1:
+        raise ValueError("train.gradient_interference.every_n_steps must be >= 1")
+    gradient_interference_next_update = gradient_interference_every_n_steps
+    gradient_interference_probe_params = []
+    if gradient_interference_enabled:
+        named_trainable = {
+            name: parameter
+            for name, parameter in _unwrap_transformer_for_attn().named_parameters()
+            if parameter.requires_grad
+        }
+        if not gradient_interference_parameter_names:
+            raise ValueError("Gradient-interference parameter_names must not be empty")
+        missing_probe_names = [
+            name for name in gradient_interference_parameter_names
+            if name not in named_trainable
+        ]
+        if missing_probe_names:
+            raise ValueError(
+                "Unknown or frozen gradient-interference probe parameters: "
+                + ", ".join(missing_probe_names)
+            )
+        gradient_interference_probe_params = [
+            named_trainable[name] for name in gradient_interference_parameter_names
+        ]
+        logger.info(
+            "Gradient-interference probe enabled at most every %d update(s), on the next eligible "
+            "final microbatch; rank-local, unscaled loss gradients over %d parameters / %d scalars: %s\n",
+            gradient_interference_every_n_steps,
+            len(gradient_interference_probe_params),
+            sum(parameter.numel() for parameter in gradient_interference_probe_params),
+            list(gradient_interference_parameter_names),
+        )
 
     # choose the cleanest timestep (min sigma) for "history" tokens
     _sigmas_all = noise_scheduler.sigmas.to(device=accelerator.device)
@@ -1694,12 +2147,56 @@ def main():
     logger.info(f"Start training into {exp_dir}\n")
     logger.logger.propagate = False  # not propagate to the root logger (console)
     progress_bar = tqdm(
-        range(total_updated_steps),
+        range(display_total_steps),
         initial=global_update_step,
         desc="Training",
         ncols=175,
         disable=not accelerator.is_main_process
     )
+
+    def _transformer_sdpa_context():
+        if transformer_sdpa_backend == "auto" or not torch.cuda.is_available():
+            return nullcontext()
+        return torch.backends.cuda.sdp_kernel(
+            enable_flash=transformer_sdpa_backend == "flash",
+            enable_mem_efficient=transformer_sdpa_backend == "mem_efficient",
+            enable_math=transformer_sdpa_backend == "math",
+        )
+
+    flash_attention_profiled = False
+
+    def _profiled_transformer_forward(**forward_kwargs):
+        nonlocal flash_attention_profiled
+        should_profile = (
+            verify_flash_attention_once
+            and not flash_attention_profiled
+            and torch.cuda.is_available()
+            and accelerator.is_main_process
+        )
+        with _transformer_sdpa_context():
+            if not should_profile:
+                return transformer(**forward_kwargs)
+            activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+            with torch.profiler.profile(activities=activities) as prof:
+                output = transformer(**forward_kwargs)
+                torch.cuda.synchronize(accelerator.device)
+            flash_attention_profiled = True
+            event_names = {event.key for event in prof.key_averages()}
+            flash_hits = sorted(
+                name for name in event_names
+                if "scaled_dot_product_flash_attention" in name or "flash_attention" in name
+            )
+            if flash_hits:
+                logger.info("FlashAttention SDPA verified for transformer forward: %s", flash_hits)
+            else:
+                logger.warning(
+                    "FlashAttention SDPA was not observed in the profiled transformer forward. "
+                    "backend=%s dtype=%s device=%s",
+                    transformer_sdpa_backend,
+                    forward_kwargs["hidden_states"].dtype,
+                    forward_kwargs["hidden_states"].device,
+                )
+            return output
 
     def _discard_pending_update() -> None:
         # `AcceleratedOptimizer.zero_grad()` is a no-op when sync_gradients is False,
@@ -1716,11 +2213,39 @@ def main():
 
     # Mixed training iterators
     train_iter_3d = yield_forever(train_loader_3d)
-    train_iter_4d = yield_forever(train_loader_4d)
-    train_iter_physics = yield_forever(train_loader_physics) if train_loader_physics is not None else None
+    train_iters_4d = [yield_forever(loader) for loader in train_loaders_4d]
+    dataset_4d_source_probs = [spec["prob"] for spec in dataset_4d_specs]
+    dataset_4d_source_names = [Path(spec["path"]).stem for spec in dataset_4d_specs]
+
+    def _choose_4d_source_index() -> int:
+        return int(random.choices(
+            range(len(train_iters_4d)), weights=dataset_4d_source_probs, k=1
+        )[0])
+    train_iters_physics = [yield_forever(loader) for loader in train_loaders_physics]
+    train_iter_physics = train_iters_physics[0] if train_iters_physics else None
+    physics_source_probs = [spec["prob"] for spec in physics_dataset_specs]
+    physics_source_names = [Path(spec["path"]).stem for spec in physics_dataset_specs]
+
+    def _choose_physics_source_index() -> int:
+        if not train_iters_physics:
+            return 0
+        return int(random.choices(range(len(train_iters_physics)), weights=physics_source_probs, k=1)[0])
     objaverse_train_iter = yield_forever(objaverse_train_loader)
     # Probability to pick 4D at each iter (default 0.5)
     p_4d = float(configs["train"].get("prob_4d", 0.5))
+    debug_step_timing = bool(configs["train"].get("debug_step_timing", False))
+    gpu_memory_logging = bool(configs["train"].get("gpu_memory_logging", False))
+    gpu_memory_log_freq = max(1, int(configs["train"].get("gpu_memory_log_freq", 1)))
+    max_nonfinite_retries = int(configs["train"].get("max_nonfinite_retries", 20))
+    nonfinite_retry_count = 0
+    micro_step = 0
+    # Retain the actual losses from every microbatch contributing to an
+    # optimizer update.  Without this window, gradient accumulation reports
+    # only its final microbatch and silently drops losses from the other modes.
+    loss_log_window: dict[str, dict[str, list[torch.Tensor]]] = {}
+    batch_log_window: list[torch.Tensor] = []
+    if gpu_memory_logging and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(accelerator.device)
     for _ in range(10**12):  # effectively infinite, controlled by max_train_steps
 
         if global_update_step == args.max_train_steps:
@@ -1728,39 +2253,110 @@ def main():
             logger.logger.propagate = True  # propagate to the root logger (console)
             accelerator.wait_for_everyone()
             if accelerator.is_main_process:
-                wandb.finish()
+                tracker.finish()
             accelerator.end_training()
             logger.info("Training finished!\n")
             return
 
-        if freeze_transformer:
-            transformer.eval()
-        else:
-            transformer.train()
+        transformer.train()
 
         with accelerator.accumulate(transformer):
-            # Randomly choose dataset for this iteration
-            use_physics = train_iter_physics is not None and random.random() < physics_data_prob
-            if use_physics:
-                is_single_object_step = False
-                batch = next(train_iter_physics)
-                use_4d = True
-                mode = "4d"
-                switch_to_mode(mode)
-            else:
-                is_single_object_step = random.random() < single_object_reg_prob and single_object_configs != []
-                if is_single_object_step:
-                    batch = next(objaverse_train_iter)
-                    use_4d = False
-                    mode = "single"
-                else:
-                    use_4d = random.random() < p_4d
-                    batch = next(train_iter_4d) if use_4d else next(train_iter_3d)
-                    mode = "4d" if use_4d else "3d"
-                    # Switch attention mode
-                    switch_to_mode(mode)
+            micro_step += 1
+            timing_start = time.perf_counter()
+            last_timing = timing_start
+            if debug_step_timing and torch.cuda.is_available() and not gpu_memory_logging:
+                torch.cuda.reset_peak_memory_stats(accelerator.device)
 
-            images_hw3 = batch["images"] # [N, H, W, 3]
+            def _debug_timing(stage: str) -> None:
+                nonlocal last_timing
+                if not debug_step_timing or not accelerator.is_main_process:
+                    return
+                now = time.perf_counter()
+                try:
+                    current_mode = mode
+                except (NameError, UnboundLocalError):
+                    current_mode = "pending"
+                memory_suffix = ""
+                if torch.cuda.is_available():
+                    allocated_gib = torch.cuda.memory_allocated(accelerator.device) / (1024 ** 3)
+                    reserved_gib = torch.cuda.memory_reserved(accelerator.device) / (1024 ** 3)
+                    peak_gib = torch.cuda.max_memory_allocated(accelerator.device) / (1024 ** 3)
+                    memory_suffix = (
+                        f" mem_alloc_gib={allocated_gib:.3f}"
+                        f" mem_reserved_gib={reserved_gib:.3f}"
+                        f" mem_peak_gib={peak_gib:.3f}"
+                    )
+                logger.info(
+                    f"[timing] update={global_update_step:06d} micro={micro_step:06d} "
+                    f"stage={stage} mode={current_mode} "
+                    f"dt={now - last_timing:.3f}s total={now - timing_start:.3f}s "
+                    f"sync={accelerator.sync_gradients}"
+                    f"{memory_suffix}"
+                )
+                last_timing = now
+
+            # Randomly choose a dataset for this iteration.
+            _debug_timing("mode_rng")
+            chosen_use_physics = bool(train_iters_physics) and random.random() < physics_data_prob
+            if chosen_use_physics:
+                physics_source_index = _choose_physics_source_index()
+                mode_choice = {
+                    "use_physics": True,
+                    "is_single_object_step": False,
+                    "use_4d": False,
+                    "mode": "physics",
+                    "physics_source_index": physics_source_index,
+                    "physics_source_name": physics_source_names[physics_source_index],
+                }
+            else:
+                chosen_single_object = random.random() < single_object_reg_prob and single_object_configs != []
+                if chosen_single_object:
+                    mode_choice = {
+                        "use_physics": False,
+                        "is_single_object_step": True,
+                        "use_4d": False,
+                        "mode": "single",
+                    }
+                else:
+                    chosen_use_4d = random.random() < p_4d
+                    dataset_4d_source_index = _choose_4d_source_index() if chosen_use_4d else 0
+                    mode_choice = {
+                        "use_physics": False,
+                        "is_single_object_step": False,
+                        "use_4d": chosen_use_4d,
+                        "mode": "4d" if chosen_use_4d else "3d",
+                        "dataset_4d_source_index": dataset_4d_source_index,
+                        "dataset_4d_source_name": dataset_4d_source_names[dataset_4d_source_index],
+                    }
+            use_physics = bool(mode_choice["use_physics"])
+            is_single_object_step = bool(mode_choice["is_single_object_step"])
+            use_4d = bool(mode_choice["use_4d"])
+            mode = mode_choice["mode"]
+            if use_physics:
+                physics_source_index = int(mode_choice.get("physics_source_index", 0))
+                physics_source_name = str(mode_choice.get("physics_source_name", "physics"))
+                _debug_timing(f"batch_wait:physics:{physics_source_name}")
+                batch = next(train_iters_physics[physics_source_index])
+            else:
+                if is_single_object_step:
+                    _debug_timing("batch_wait:single")
+                    batch = next(objaverse_train_iter)
+                else:
+                    if use_4d:
+                        dataset_4d_source_index = int(mode_choice.get("dataset_4d_source_index", 0))
+                        dataset_4d_source_name = str(mode_choice.get("dataset_4d_source_name", "4d"))
+                        _debug_timing(f"batch_wait:4d:{dataset_4d_source_name}")
+                        batch = next(train_iters_4d[dataset_4d_source_index])
+                    else:
+                        _debug_timing("batch_wait:3d")
+                        batch = next(train_iter_3d)
+            switch_to_mode(mode)
+            _debug_timing("batch")
+
+            dual_spatial_full_conditioning = bool(
+                configs["train"].get("dual_spatial_full_conditioning", False)
+            )
+            images_hw3 = batch["images"]  # [N, H, W, 3]
             images_hw3 = apply_advanced_image_masking(images_hw3, batch["num_parts"], mode)
             with torch.no_grad():
                 preprocess_kwargs = {
@@ -1775,42 +2371,102 @@ def main():
                     preprocess_kwargs["do_center_crop"] = False
                 pixel_values = feature_extractor_dinov2(**preprocess_kwargs).pixel_values
             pixel_values = pixel_values.to(device=accelerator.device, dtype=weight_dtype) # [N, 3, Hf, Wf]
+            _debug_timing("preprocess")
             # Original single-image tokens (frozen DINO)
             with torch.no_grad():
                 single_tokens = image_encoder_dinov2(pixel_values).last_hidden_state  # [N, T, D]
+            _debug_timing("dino")
 
             # Group indices by objects using num_parts
             num_parts = batch["num_parts"].to(accelerator.device) # [M]
             num_objects = num_parts.shape[0]
-            # Use only per-part single-image DINO tokens
+            # Default condition: per-part/per-frame image tokens. With object-mask
+            # conditioning these are the masked local object crops.
             image_embeds = single_tokens  # [N, Ts, D]
+            image_embeds_spatial = None
+
+            should_encode_full_frame = dual_spatial_full_conditioning and mode == "physics"
+            if should_encode_full_frame:
+                if dual_spatial_full_conditioning and mode == "physics" and ("num_frames" not in batch or "num_spatial_parts" not in batch):
+                    raise ValueError(
+                        "train.dual_spatial_full_conditioning requires physics spatiotemporal-grid batches"
+                    )
+                if dual_spatial_full_conditioning and mode == "physics" and "images_full" not in batch:
+                    raise ValueError(
+                        "full-frame spatial conditioning requires dataset.return_full_frame_conditioning=true"
+                    )
+                images_full_hw3 = batch["images_full"]
+                with torch.no_grad():
+                    preprocess_kwargs_full = {
+                        "images": images_full_hw3,
+                        "return_tensors": "pt",
+                    }
+                    if target_image_size is not None:
+                        target_size = {"height": target_image_size, "width": target_image_size}
+                        preprocess_kwargs_full["size"] = target_size
+                        preprocess_kwargs_full["crop_size"] = target_size
+                        preprocess_kwargs_full["do_resize"] = True
+                        preprocess_kwargs_full["do_center_crop"] = False
+                    pixel_values_full = feature_extractor_dinov2(**preprocess_kwargs_full).pixel_values
+                pixel_values_full = pixel_values_full.to(device=accelerator.device, dtype=weight_dtype)
+                with torch.no_grad():
+                    image_embeds_spatial = image_encoder_dinov2(pixel_values_full).last_hidden_state
 
             negative_image_embeds = torch.zeros_like(image_embeds)
+            negative_image_embeds_spatial = (
+                torch.zeros_like(image_embeds_spatial) if image_embeds_spatial is not None else None
+            )
 
+            matrix_training_active = matrix_training_enabled and mode == "physics"
+            df_active = df_enabled and mode in df_modes and not matrix_training_active
+            rollout_local = image_embeds.detach().clone() if matrix_training_active else None
+            rollout_full = image_embeds_spatial.detach().clone() if matrix_training_active and image_embeds_spatial is not None else None
             if configs["train"]["cfg_dropout_prob"] > 0:
                 # Drop entire conditions per part/frame so multi-frame objects do not lose all context at once
                 dropout_mask = torch.rand(image_embeds.shape[0], device=accelerator.device) < configs["train"]["cfg_dropout_prob"]  # [N]
+                if matrix_training_active:
+                    # Inference's unconditional branch drops the entire scene.
+                    dropout_mask = (torch.rand(num_objects, device=accelerator.device) < configs["train"]["cfg_dropout_prob"]).repeat_interleave(num_parts)
                 if dropout_mask.any():
                     image_embeds[dropout_mask] = negative_image_embeds[dropout_mask]
+                    if image_embeds_spatial is not None:
+                        image_embeds_spatial[dropout_mask] = negative_image_embeds_spatial[dropout_mask]
 
             if configs["train"]["occlusion_dropout_prob"] > 0:
                 dropout_mask = torch.rand_like(image_embeds, device=accelerator.device) < configs["train"]["occlusion_dropout_prob"]
                 if dropout_mask.any():
                     image_embeds[dropout_mask] = negative_image_embeds[dropout_mask]
+                    if image_embeds_spatial is not None:
+                        image_embeds_spatial[dropout_mask] = negative_image_embeds_spatial[dropout_mask]
 
-            part_surfaces = batch["part_surfaces"] # [N, P, 6]
-            part_surfaces = part_surfaces.to(device=accelerator.device, dtype=weight_dtype)
-
-            with torch.no_grad():
-                latents = vae.encode(
-                    part_surfaces, 
-                    **configs["model"]["vae"]
-                ).latent_dist.sample()
+            part_surfaces = batch.get("part_surfaces")
+            if "part_latents" in batch:
+                if part_surfaces is not None:
+                    raise ValueError("Physics batch unexpectedly contains both surfaces and cached latents")
+                latents = batch["part_latents"].to(
+                    device=accelerator.device, dtype=weight_dtype
+                )
+                _debug_timing("latent_cache")
+            else:
+                if part_surfaces is None:
+                    raise ValueError("Physics batch needs part_surfaces or part_latents")
+                if offload_vae_for_latent_cache:
+                    raise ValueError(
+                        "train.offload_vae_for_latent_cache=true requires every physics frame "
+                        "to provide cached part_latents"
+                    )
+                part_surfaces = part_surfaces.to(device=accelerator.device, dtype=weight_dtype)
+                with torch.no_grad():
+                    latents = vae.encode(
+                        part_surfaces,
+                        **configs["model"]["vae"]
+                    ).latent_dist.sample()
+                _debug_timing("vae_encode")
 
             noise = torch.randn_like(latents)
             # For weighting schemes where we sample timesteps non-uniformly
             # ---- DF-aware per-token timestep sampling ----
-            if df_enabled:
+            if df_active:
                 # total token count N across all objects/parts
                 N_tokens = latents.shape[0]
                 # independent per-token density sampling
@@ -1851,7 +2507,19 @@ def main():
                 noise = noise.float()
             else:
                 sigmas = get_sigmas(timesteps, len(latents.shape), weight_dtype)
+            sigmas = get_sigmas(timesteps, len(latents.shape), torch.float32 if force_fp32 else weight_dtype)
             noisy_latents = (1. - sigmas) * latents + sigmas * noise
+            matrix_metadata = None
+            if matrix_training_active:
+                if "num_frames" not in batch or "num_spatial_parts" not in batch:
+                    raise ValueError("inference_matrix requires physics spatiotemporal grid batches")
+                noisy_latents, noise, timesteps, sigmas, context_mask, matrix_metadata = prepare_matrix_training(
+                    latents, batch["num_frames"], batch["num_spatial_parts"],
+                    batch.get("motion_type_ids"), matrix_scheduler, matrix_training_cfg,
+                    matrix_active_mix_steps,
+                )
+                matrix_metadata["rollout_local"] = rollout_local
+                matrix_metadata["rollout_full"] = rollout_full
             latent_model_input = noisy_latents.to(weight_dtype)
 
             # Note: CFG dropout is applied via gating above, so no in-place
@@ -1873,74 +2541,108 @@ def main():
             ones = torch.ones_like(num_parts).to(device=accelerator.device)
             
             attn_kwargs = {"num_parts": num_parts, "num_frames": ones}
-            if use_4d:
+            if mode == "physics" and "num_frames" in batch and "num_spatial_parts" in batch:
+                attn_kwargs = {
+                    "num_frames": batch["num_frames"].to(accelerator.device),
+                    "num_parts": batch["num_spatial_parts"].to(accelerator.device),
+                    "layout": "frame_major",
+                    "mixing_mode": mixing_mode,
+                }
+            elif use_4d:
                 attn_kwargs = {"num_frames": num_parts, "num_parts": ones}
             elif is_single_object_step:
                 attn_kwargs = {"num_parts": ones, "num_frames": ones}
 
-            model_pred = transformer(
-                hidden_states=latent_model_input,
-                timestep=timesteps,
-                encoder_hidden_states=image_embeds,
-                attention_kwargs=attn_kwargs,
-            ).sample
+            if matrix_metadata is not None:
+                attn_kwargs["inference_matrix"] = matrix_metadata
+
+
+            representation_alignment_step_active = (
+                representation_alignment_active
+                and representation_alignment_projector is not None
+                and mode in representation_alignment_modes
+            )
+
+            motion_type_ids = batch.get("motion_type_ids", None)
+            if enable_motion_type_embedding:
+                # Legacy 3D/4D datasets predate physical motion labels.  Some
+                # frame-based samples expose an empty tensor rather than
+                # omitting the key, which must not be forwarded as a zero-size
+                # conditioning batch.  Give those established modes explicit
+                # semantics while requiring physics data to stay fully labeled.
+                if motion_type_ids is None or motion_type_ids.numel() == 0:
+                    if mode == "physics":
+                        raise ValueError(
+                            "Physics batch has no motion_type_ids; rigid/static/deformable "
+                            "labels are required when motion-type conditioning is enabled"
+                        )
+                    default_motion_type = 2 if mode == "4d" else 0
+                    motion_type_ids = torch.full(
+                        (latent_model_input.shape[0],),
+                        default_motion_type,
+                        device=accelerator.device,
+                        dtype=torch.long,
+                    )
+                else:
+                    motion_type_ids = motion_type_ids.to(
+                        device=accelerator.device, dtype=torch.long
+                    ).reshape(-1)
+                    if motion_type_ids.shape[0] != latent_model_input.shape[0]:
+                        raise ValueError(
+                            f"{mode} batch has {motion_type_ids.shape[0]} motion labels "
+                            f"for {latent_model_input.shape[0]} latent banks"
+                        )
+
+            transformer_forward_kwargs = {
+                "hidden_states": latent_model_input,
+                "timestep": timesteps,
+                "encoder_hidden_states": image_embeds,
+                "attention_kwargs": attn_kwargs,
+                "motion_type_ids": motion_type_ids,
+                "return_representation_features": representation_alignment_step_active,
+                "representation_feature_block_ids": representation_alignment_block_ids if representation_alignment_step_active else None,
+            }
+            if image_embeds_spatial is not None:
+                transformer_forward_kwargs["encoder_hidden_states_temporal"] = image_embeds
+                transformer_forward_kwargs["encoder_hidden_states_spatial"] = image_embeds_spatial
+
+            transformer_output = _profiled_transformer_forward(
+                **transformer_forward_kwargs,
+            )
+            model_pred = transformer_output.sample
+            _debug_timing("transformer")
 
             # Keep a copy of the raw model predictions for consistency loss
-            raw_model_pred = model_pred
 
-            layout_pose_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
-            layout_pose_valid_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
-            room_layout_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
-            room_layout_valid_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
-            layout_latents = None
-            use_room_aux = mode == "3d"
-            if use_room_aux and (layout_pose_aux_head is not None or room_layout_aux_head is not None):
-                if configs["train"]["training_objective"] == "x0":
-                    layout_latents = raw_model_pred.float() * (-sigmas.float()) + noisy_latents.float()
-                elif configs["train"]["training_objective"] == "v":
-                    layout_latents = noisy_latents.float() - sigmas.float() * raw_model_pred.float()
-                elif configs["train"]["training_objective"] == "-v":
-                    layout_latents = noisy_latents.float() + sigmas.float() * raw_model_pred.float()
-                else:
-                    layout_latents = raw_model_pred.float()
-
-            if use_room_aux and layout_pose_aux_head is not None:
-                layout_pose_pred = layout_pose_aux_head(layout_latents)
-                layout_pose_target, layout_pose_mask = _build_layout_pose_targets(
-                    part_surfaces=part_surfaces,
+            representation_alignment_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            representation_alignment_direct_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            representation_alignment_relational_loss = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            representation_alignment_weight_mean = torch.tensor(0.0, device=accelerator.device, dtype=torch.float32)
+            representation_alignment_pair_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
+            representation_alignment_block_count = torch.tensor(0, device=accelerator.device, dtype=torch.long)
+            if representation_alignment_step_active:
+                representation_features = transformer_output.representation_features or {}
+                projected_representation_features = representation_alignment_projector(representation_features)
+                representation_alignment_loss, representation_alignment_terms = _compute_representation_alignment_loss(
+                    projected_features=projected_representation_features,
+                    target_latents=latents,
                     num_parts=num_parts,
-                    room_geometries=batch.get("room_geometry", []),
+                    num_frames=batch.get("num_frames"),
+                    num_spatial_parts=batch.get("num_spatial_parts"),
+                    sigmas=sigmas,
+                    direct_weight=representation_alignment_direct_weight,
+                    relational_weight=representation_alignment_relational_weight,
+                    sigma_power=representation_alignment_sigma_power,
+                    max_sigma=representation_alignment_max_sigma,
+                    fallback_consecutive=representation_alignment_fallback_consecutive,
+                    skip_first_spatial_parts=representation_alignment_skip_first_spatial_parts,
+                    return_loss_components=gradient_interference_enabled,
                 )
-                layout_pose_valid_count = layout_pose_mask.long().sum()
-                if layout_pose_mask.any():
-                    layout_pose_loss = tF.mse_loss(
-                        layout_pose_pred[layout_pose_mask].float(),
-                        layout_pose_target[layout_pose_mask].float(),
-                    )
-                else:
-                    layout_pose_loss = layout_pose_pred.sum() * 0.0
-
-            if use_room_aux and room_layout_aux_head is not None:
-                room_layout_pred = room_layout_aux_head(layout_latents, num_parts)
-                room_layout_target, room_layout_mask = _build_room_layout_targets(
-                    part_surfaces=part_surfaces,
-                    num_parts=num_parts,
-                    room_geometries=batch.get("room_geometry", []),
-                )
-                room_layout_valid_count = room_layout_mask.long().sum()
-                if room_layout_mask.any():
-                    room_layout_reg_loss = tF.mse_loss(
-                        room_layout_pred[room_layout_mask, :6].float(),
-                        room_layout_target[room_layout_mask, :6].float(),
-                    )
-                    room_layout_presence_loss = tF.binary_cross_entropy_with_logits(
-                        room_layout_pred[room_layout_mask, 6:].float(),
-                        room_layout_target[room_layout_mask, 6:].float(),
-                    )
-                    room_layout_loss = room_layout_reg_loss + room_layout_presence_loss
-                else:
-                    room_layout_loss = room_layout_pred.sum() * 0.0
-
+                representation_alignment_direct_loss = representation_alignment_terms["direct"]
+                representation_alignment_relational_loss = representation_alignment_terms["relational"]
+                representation_alignment_weight_mean = representation_alignment_terms["weight"]
+                representation_alignment_pair_count = representation_alignment_terms["pairs"]
+                representation_alignment_block_count = representation_alignment_terms["blocks"]
             if configs["train"]["training_objective"] == "x0":  # Section 5 of https://arxiv.org/abs/2206.00364
                 model_pred = model_pred.float() * (-sigmas) + noisy_latents  # predicted x_0
                 target = latents
@@ -1968,24 +2670,7 @@ def main():
             diff_loss = diff_loss.mean(dim=list(range(1, len(diff_loss.shape))))  # [N]
 
             # Intra-object consecutive consistency loss on raw model predictions
-            cons_weight = float(configs["train"].get("consistency_loss_weight", 0.0))
-            consistency_loss = torch.tensor(0.0, device=accelerator.device, dtype=diff_loss.dtype)
-            if cons_weight > 0.0 and mode == "4d":
-                pred_flat = raw_model_pred.float().view(raw_model_pred.shape[0], -1)  # [N, *]
-                parts_ptr = 0
-                all_pairs = []
-                for m in range(num_objects):
-                    k = int(num_parts[m].item())
-                    if k > 1:
-                        seq = pred_flat[parts_ptr:parts_ptr + k]  # [k, *]
-                        diffs = seq[1:] - seq[:-1]               # [k-1, *]
-                        pair_loss = (diffs.pow(2).mean(dim=1))   # [k-1]
-                        all_pairs.append(pair_loss)
-                    parts_ptr += k
-                if len(all_pairs) > 0:
-                    consistency_loss = torch.cat(all_pairs, dim=0).mean()
-
-            if df_enabled and context_mask is not None:
+            if context_mask is not None:
                 # target-only reduction for diffusion loss
                 target_mask = (~context_mask).to(diff_loss.dtype)
                 denom = target_mask.sum().clamp_min(1.0)
@@ -1993,27 +2678,64 @@ def main():
             else:
                 base_loss = diff_loss.mean()
 
-            loss = base_loss + cons_weight * consistency_loss
-            if layout_pose_aux_head is not None:
-                loss = loss + layout_pose_aux_weight * layout_pose_loss
-            if room_layout_aux_head is not None:
-                loss = loss + room_layout_aux_weight * room_layout_loss
+            gradient_interference_logs = {}
+            gradient_interference_step_active = (
+                gradient_interference_enabled
+                and representation_alignment_step_active
+                and accelerator.sync_gradients
+                and global_update_step + 1 >= gradient_interference_next_update
+            )
+            if gradient_interference_step_active:
+                weighted_probe_losses = {}
+                if representation_alignment_step_active:
+                    if representation_alignment_direct_weight > 0.0:
+                        weighted_probe_losses["direct"] = representation_alignment_terms["weighted_direct"]
+                    if representation_alignment_relational_weight > 0.0:
+                        weighted_probe_losses["relational"] = representation_alignment_terms["weighted_relational"]
+                probe_metrics = probe_loss_gradients(
+                    base_loss, weighted_probe_losses, gradient_interference_probe_params,
+                    loss_scale=accelerator.scaler.get_scale() if accelerator.scaler is not None else 1.0,
+                )
+                gradient_interference_logs = {
+                    f"gradient_interference/{key}": value for key, value in probe_metrics.items()
+                }
+                source = physics_source_name if mode == "physics" else mode
+                gradient_interference_logs.update({
+                    f"gradient_interference/by_source/{source}/{key}": value
+                    for key, value in probe_metrics.items()
+                })
+                gradient_interference_logs.update({
+                    "gradient_interference/sampled_microbatch": 1,
+                    "gradient_interference/rank": accelerator.process_index,
+                    "gradient_interference/source": source,
+                    "gradient_interference/probe_scalars": sum(p.numel() for p in gradient_interference_probe_params),
+                })
+                gradient_interference_next_update = global_update_step + 1 + gradient_interference_every_n_steps
+
+            loss = base_loss
+            if representation_alignment_step_active:
+                loss = loss + representation_alignment_loss
 
             # Ensure optional embedding parameters participate every step to keep DDP reductions consistent.
             base_transformer = _unwrap_transformer_for_attn()
             zero_refs = []
             for attr in (
                 "frame_embedding",
+                "motion_type_embedding",
                 "dynamic_embedding",
                 "dynamic_embedding_per_block",
                 "static_embedding",
                 "static_embedding_per_block",
                 "part_embedding",
+                "instance_type_embedding",
+                "object_id_embedding",
             ):
                 module = getattr(base_transformer, attr, None)
                 if module is None:
                     continue
-                if hasattr(module, "weight") and getattr(module.weight, "requires_grad", False):
+                if hasattr(module, "parameters"):
+                    zero_refs.extend(param for param in module.parameters() if param.requires_grad)
+                elif hasattr(module, "weight") and getattr(module.weight, "requires_grad", False):
                     zero_refs.append(module.weight)
                 elif torch.is_tensor(module) and getattr(module, "requires_grad", False):
                     zero_refs.append(module)
@@ -2024,7 +2746,7 @@ def main():
                 loss = loss + zero_loss
 
             aux_zero_refs = []
-            for aux_head in (layout_pose_aux_head, room_layout_aux_head):
+            for aux_head in (representation_alignment_projector,):
                 if aux_head is None:
                     continue
                 aux_zero_refs.extend(param for param in aux_head.parameters() if param.requires_grad)
@@ -2040,63 +2762,121 @@ def main():
             if accelerator.num_processes > 1:
                 finite_int = accelerator.reduce(finite_int, reduction="min")
             if finite_int.item() == 0:
+                nonfinite_retry_count += 1
                 _discard_pending_update()
+                loss_log_window.clear()
+                batch_log_window.clear()
+                if nonfinite_retry_count == 1 or nonfinite_retry_count >= max_nonfinite_retries:
+                    def _finite_summary(name: str, value: Optional[torch.Tensor]) -> str:
+                        if value is None:
+                            return f"{name}=None"
+                        detached = value.detach().float()
+                        finite = torch.isfinite(detached)
+                        finite_values = detached[finite]
+                        max_abs = (
+                            finite_values.abs().amax().item()
+                            if finite_values.numel() > 0 else float("nan")
+                        )
+                        return (
+                            f"{name}[shape={tuple(detached.shape)},"
+                            f"finite={int(finite.sum().item())}/{detached.numel()},"
+                            f"max_abs_finite={max_abs:.6g}]"
+                        )
+
+                    base_transformer = _unwrap_transformer_for_attn()
+                    logger.error(
+                        "Non-finite loss diagnostics: "
+                        + "; ".join((
+                            _finite_summary("model_pred", model_pred),
+                            _finite_summary("base_loss", base_loss),
+                            _finite_summary("total_loss", loss),
+                        ))
+                    )
+                if nonfinite_retry_count >= max_nonfinite_retries:
+                    raise RuntimeError(
+                        f"Non-finite loss persisted for {nonfinite_retry_count} consecutive micro-steps "
+                        f"at update [{global_update_step:06d}] in mode [{mode}]. "
+                        "Stopping instead of retrying forever. Disable newly added conditioning paths or lower precision-sensitive settings."
+                    )
                 logger.warning(
                     f"Non-finite loss detected at update [{global_update_step:06d}] in mode [{mode}]; "
                     "discarded accumulated gradients and restarting this optimizer step."
                 )
                 continue
 
+            nonfinite_retry_count = 0
+            mode_loss_window = loss_log_window.setdefault(
+                mode, {"loss": [], "loss_base": []}
+            )
+            mode_loss_window["loss"].append(loss.detach())
+            mode_loss_window["loss_base"].append(base_loss.detach())
+
+            # Keep the existing mean-of-microbatch-losses objective: smaller
+            # physics batches must not silently reduce the configured physics mix.
+            target_count = (~context_mask).sum() if context_mask is not None else latents.new_tensor(latents.shape[0])
+            batch_log_window.append(torch.stack((
+                target_count.new_tensor(latents.shape[0]), target_count,
+                target_count.new_tensor(1),
+            )).detach().float())
+
             # Backpropagate
             accelerator.backward(loss)
+            _debug_timing("backward")
             if accelerator.sync_gradients:
                 clip_params = [param for group in optimizer.param_groups for param in group["params"]]
                 accelerator.clip_grad_norm_(clip_params, args.max_grad_norm)
+                _debug_timing("clip")
 
             optimizer.step()
             lr_scheduler.step()
             optimizer.zero_grad()
+            _debug_timing("optim")
 
         # Checks if the accelerator has performed an optimization step behind the scenes
         if accelerator.sync_gradients:
-            # Gather the losses across all processes for logging (if we use distributed training)
-            loss = accelerator.gather(loss.detach()).mean()
+            # Average every microbatch that contributed to this optimizer
+            # update, preserving separate values for every mode encountered.
+            batch_totals = accelerator.gather(
+                torch.stack(batch_log_window).sum(dim=0).view(1, 3)
+            ).mean(dim=0)
+            batch_log_window.clear()
+            mode_losses_for_log = {}
+            all_window_losses = []
+            all_window_base_losses = []
+            for logged_mode, values in loss_log_window.items():
+                local_loss = torch.stack(values["loss"]).mean()
+                local_base = torch.stack(values["loss_base"]).mean()
+                mode_losses_for_log[logged_mode] = {
+                    "loss": accelerator.gather(local_loss).mean().item(),
+                    "loss_base": accelerator.gather(local_base).mean().item(),
+                }
+                all_window_losses.extend(values["loss"])
+                all_window_base_losses.extend(values["loss_base"])
+            loss = accelerator.gather(torch.stack(all_window_losses).mean()).mean()
+            base_loss_for_log = accelerator.gather(
+                torch.stack(all_window_base_losses).mean()
+            ).mean()
+            loss_log_window.clear()
 
             logs = {
                 "loss": loss.item(),
+                "loss_base": base_loss_for_log.item(),
                 "lr": lr_scheduler.get_last_lr()[0],
-                f"{mode}_loss": loss.item(),
+                "batch/banks_per_update_per_gpu": batch_totals[0].item(),
+                "batch/targets_per_update_per_gpu": batch_totals[1].item(),
+                "batch/microbatches_per_update": batch_totals[2].item(),
             }
-            # Log DF stats if enabled
-            if df_enabled and ("context_mask" in locals()) and (context_mask is not None):
-                with torch.no_grad():
-                    tgt_ratio = ((~context_mask).float().mean()).item()
-                logs.update({"df/target_ratio": tgt_ratio})
-            # Log consistency and total loss if enabled
-            if configs["train"].get("consistency_loss_weight", 0.0) > 0.0:
-                # Mirror the actual loss composition in logs
-                if df_enabled and ("context_mask" in locals()) and (context_mask is not None):
-                    with torch.no_grad():
-                        target_mask = (~context_mask).to(diff_loss.dtype)
-                        denom = target_mask.sum().clamp_min(1.0)
-                        base_loss_log = (diff_loss * target_mask).sum() / denom
-                else:
-                    base_loss_log = diff_loss.mean()
+            logs.update(gradient_interference_logs)
+            if representation_alignment_step_active:
+                rep_pair_count = accelerator.gather(representation_alignment_pair_count.detach()).sum()
+                rep_block_count = accelerator.gather(representation_alignment_block_count.detach()).sum()
                 logs.update({
-                    "loss_consistency": consistency_loss.item(),
-                    "loss_total": (base_loss_log + configs["train"]["consistency_loss_weight"] * consistency_loss).item(),
-                })
-            if layout_pose_aux_head is not None:
-                valid_count = accelerator.gather(layout_pose_valid_count.detach()).sum()
-                logs.update({
-                    "loss_layout_pose": layout_pose_loss.item(),
-                    "layout_pose_valid": int(valid_count.item()),
-                })
-            if room_layout_aux_head is not None:
-                valid_count = accelerator.gather(room_layout_valid_count.detach()).sum()
-                logs.update({
-                    "loss_room_layout": room_layout_loss.item(),
-                    "room_layout_valid": int(valid_count.item()),
+                    "loss_representation_alignment": representation_alignment_loss.item(),
+                    "loss_representation_alignment_direct": representation_alignment_direct_loss.item(),
+                    "loss_representation_alignment_relational": representation_alignment_relational_loss.item(),
+                    "representation_alignment_weight": representation_alignment_weight_mean.item(),
+                    "representation_alignment_pairs": int(rep_pair_count.item()),
+                    "representation_alignment_blocks": int(rep_block_count.item()),
                 })
             if use_ema_for_transformer:
                 ema_transformer.step(transformer.parameters())
@@ -2107,15 +2887,25 @@ def main():
             global_update_step += 1
 
             msg = (
-                f"[{global_update_step:06d} / {total_updated_steps:06d}] "
+                f"[{global_update_step:06d} / {display_total_steps:06d}] "
                 f"loss: {logs['loss']:.4f}, lr: {logs['lr']:.2e}, mode: {mode}"
             )
-            if 'loss_consistency' in logs and 'loss_total' in logs:
-                msg += f", loss_consistency: {logs['loss_consistency']:.4f}, loss_total: {logs['loss_total']:.4f}"
-            if 'loss_layout_pose' in logs:
-                msg += f", loss_layout_pose: {logs['loss_layout_pose']:.4f}, layout_pose_valid: {logs['layout_pose_valid']}"
-            if 'loss_room_layout' in logs:
-                msg += f", loss_room_layout: {logs['loss_room_layout']:.4f}, room_layout_valid: {logs['room_layout_valid']}"
+            if "loss_base" in logs:
+                msg += f", loss_base: {logs['loss_base']:.4f}"
+            if 'loss_representation_alignment' in logs:
+                msg += (
+                    f", loss_repr_align: {logs['loss_representation_alignment']:.4f}"
+                    f" (direct: {logs['loss_representation_alignment_direct']:.4f}, "
+                    f"rel: {logs['loss_representation_alignment_relational']:.4f}, "
+                    f"pairs: {logs['representation_alignment_pairs']})"
+                )
+            if "gradient_interference/representation/cosine" in logs:
+                msg += (
+                    f", repr_grad_probe[{logs['gradient_interference/source']}]: ("
+                    f"ratio={logs['gradient_interference/representation/norm_ratio']:.4g}, "
+                    f"cos={logs['gradient_interference/representation/cosine']:.4f}, "
+                    f"valid={logs['gradient_interference/representation/cosine_valid']})"
+                )
             if use_ema_for_transformer and 'ema' in logs:
                 msg += f", ema: {logs['ema']:.4f}"
             logger.info(msg)
@@ -2124,42 +2914,72 @@ def main():
             if (
                 global_update_step % configs["train"]["log_freq"] == 0 
                 or global_update_step == 1
+                or bool(gradient_interference_logs)
                 or global_update_step % updated_steps_per_epoch == 0 # last step of an epoch
+                or (
+                    gpu_memory_logging
+                    and global_update_step % gpu_memory_log_freq == 0
+                )
             ):  
                 if accelerator.is_main_process:
                     to_log = {
                         "training/loss": logs["loss"],
+                        "training/loss_base": logs["loss_base"],
                         "training/lr": logs["lr"],
-                        f"training_{mode}/loss": logs[f"{mode}_loss"],
                     }
-                    if "loss_consistency" in logs:
+                    for logged_mode, mode_values in mode_losses_for_log.items():
+                        to_log[f"training_{logged_mode}/loss"] = mode_values["loss"]
+                        to_log[f"training_{logged_mode}/loss_base"] = mode_values["loss_base"]
+                    for key, value in logs.items():
+                        if key.startswith(("gradient_interference/", "batch/")):
+                            to_log[f"training/{key}"] = value
+                    if (
+                        gpu_memory_logging
+                        and global_update_step % gpu_memory_log_freq == 0
+                        and torch.cuda.is_available()
+                    ):
+                        gib = float(1024 ** 3)
+                        allocated = torch.cuda.memory_allocated(accelerator.device)
+                        reserved = torch.cuda.memory_reserved(accelerator.device)
+                        peak_allocated = torch.cuda.max_memory_allocated(accelerator.device)
+                        peak_reserved = torch.cuda.max_memory_reserved(accelerator.device)
+                        device_free, device_total = torch.cuda.mem_get_info(accelerator.device)
                         to_log.update({
-                            "training/loss_consistency": logs["loss_consistency"],
-                            "training/loss_total": logs["loss_total"],
+                            "training/gpu_memory_allocated_gib": allocated / gib,
+                            "training/gpu_memory_reserved_gib": reserved / gib,
+                            "training/gpu_memory_peak_allocated_gib": peak_allocated / gib,
+                            "training/gpu_memory_peak_reserved_gib": peak_reserved / gib,
+                            "training/gpu_device_used_gib": (device_total - device_free) / gib,
+                            "training/gpu_device_total_gib": device_total / gib,
                         })
-                    if "loss_layout_pose" in logs:
+                        # With logging enabled, keep the peak window intact over
+                        # gradient-accumulation microbatches. The next record
+                        # then reports the high-water mark since this sample.
+                        torch.cuda.reset_peak_memory_stats(accelerator.device)
+                    if "loss_representation_alignment" in logs:
                         to_log.update({
-                            "training/loss_layout_pose": logs["loss_layout_pose"],
-                            "training/layout_pose_valid": logs["layout_pose_valid"],
-                            f"training_{mode}/loss_layout_pose": logs["loss_layout_pose"],
+                            "training/loss_representation_alignment": logs["loss_representation_alignment"],
+                            "training/loss_representation_alignment_direct": logs["loss_representation_alignment_direct"],
+                            "training/loss_representation_alignment_relational": logs["loss_representation_alignment_relational"],
+                            "training/representation_alignment_weight": logs["representation_alignment_weight"],
+                            "training/representation_alignment_pairs": logs["representation_alignment_pairs"],
+                            "training/representation_alignment_blocks": logs["representation_alignment_blocks"],
                         })
-                    if "loss_room_layout" in logs:
-                        to_log.update({
-                            "training/loss_room_layout": logs["loss_room_layout"],
-                            "training/room_layout_valid": logs["room_layout_valid"],
-                            f"training_{mode}/loss_room_layout": logs["loss_room_layout"],
-                        })
-                    wandb.log(to_log, step=global_update_step)
+                    tracker.log(to_log, step=global_update_step)
                     if use_ema_for_transformer:
-                        wandb.log({
+                        tracker.log({
                             "training/ema": logs["ema"]
                         }, step=global_update_step)
 
             # Save checkpoint
+            save_freq = configs["train"]["save_freq"]
+            save_freq_epoch = configs["train"]["save_freq_epoch"]
+            save_final_checkpoint = bool(configs["train"].get("save_final_checkpoint", True))
+            save_freq_epoch_steps = save_freq_epoch * updated_steps_per_epoch
             if (
-                global_update_step % configs["train"]["save_freq"] == 0  # 1. every `save_freq` steps
-                or global_update_step % (configs["train"]["save_freq_epoch"] * updated_steps_per_epoch) == 0  # 2. every `save_freq_epoch` epochs
-                or global_update_step == total_updated_steps # 3. last step of an epoch
+                (save_freq > 0 and global_update_step % save_freq == 0)  # 1. every `save_freq` steps
+                or (save_freq_epoch_steps > 0 and global_update_step % save_freq_epoch_steps == 0)  # 2. every `save_freq_epoch` epochs
+                or (save_final_checkpoint and global_update_step == total_updated_steps) # 3. final step
                 # or global_update_step == 1 # 4. first step
             ): 
 
@@ -2173,10 +2993,15 @@ def main():
                 gc.collect()
 
             # Evaluate on the validation set
+            early_eval_freq = configs["train"]["early_eval_freq"]
+            early_eval = configs["train"]["early_eval"]
+            eval_freq = configs["train"]["eval_freq"]
+            eval_freq_epoch = configs["train"]["eval_freq_epoch"]
+            eval_freq_epoch_steps = eval_freq_epoch * updated_steps_per_epoch
             if args.max_val_steps > 0 and (
-                (global_update_step % configs["train"]["early_eval_freq"] == 0 and global_update_step < configs["train"]["early_eval"])  # 1. more frequently at the beginning
-                or global_update_step % configs["train"]["eval_freq"] == 0  # 2. every `eval_freq` steps
-                or global_update_step % (configs["train"]["eval_freq_epoch"] * updated_steps_per_epoch) == 0  # 3. every `eval_freq_epoch` epochs
+                (early_eval_freq > 0 and global_update_step % early_eval_freq == 0 and global_update_step < early_eval)  # 1. more frequently at the beginning
+                or (eval_freq > 0 and global_update_step % eval_freq == 0)  # 2. every `eval_freq` steps
+                or (eval_freq_epoch_steps > 0 and global_update_step % eval_freq_epoch_steps == 0)  # 3. every `eval_freq_epoch` epochs
                 or global_update_step == total_updated_steps # 4. last step of an epoch
                 or (global_update_step == 1 and not args.offline_wandb) # 5. first step
             ):  
@@ -2197,7 +3022,7 @@ def main():
                         vae, transformer,
                         global_update_step, eval_dir,
                         accelerator, logger,
-                        args, configs
+                        args, configs, tracker
                     )
                 except Exception:
                     # Keep training alive even if validation unexpectedly fails on some rank.
@@ -2218,7 +3043,7 @@ def log_validation(
     vae, transformer, 
     global_step, eval_dir,
     accelerator, logger,  
-    args, configs
+    args, configs, tracker
 ):  
 
     if args.val_only_rank0 and not accelerator.is_main_process:
@@ -2590,19 +3415,18 @@ def log_validation(
                         return_type='pil', 
                     )
                     image_grid.save(os.path.join(eval_dir, f"{global_step:06d}", f"{key}.png"))
-                    wandb.log({f"validation/{key}": wandb.Image(image_grid)}, step=global_step)
+                    tracker.log_media(f"validation/{key}", lambda: wandb.Image(image_grid), step=global_step)
                 else: # assuming pred_rendered_images or pred_rendered_normals
                     image_grids = make_grid_for_images_or_videos(
                         value, 
                         nrow=configs['val']['nrow'],
                         return_type='ndarray',
                     )
-                    wandb.log({
-                        f"validation/{key}": wandb.Video(
-                            image_grids, 
-                            fps=configs['val']['rendering']['fps'], 
-                            format="gif"
-                    )}, step=global_step)
+                    tracker.log_media(
+                        f"validation/{key}",
+                        lambda: wandb.Video(image_grids, fps=configs['val']['rendering']['fps'], format="gif"),
+                        step=global_step,
+                    )
                     image_grids = [Image.fromarray(image_grid.transpose(1, 2, 0)) for image_grid in image_grids]
                     export_renderings(
                         image_grids, 
@@ -2611,7 +3435,7 @@ def log_validation(
                     )
 
             for k, v in metrics_dictlist.items():
-                wandb.log({f"validation/{k}": torch.tensor(v).mean().item()}, step=global_step)
+                tracker.log({f"validation/{k}": torch.tensor(v).mean().item()}, step=global_step)
         except Exception:
             logger.exception("Validation media/metrics logging failed; continuing training.")
 

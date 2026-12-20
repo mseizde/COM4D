@@ -127,6 +127,7 @@ from ..attention_processor import (
     TripoSGAttnProcessor2_0,
     PartCrafterAttnProcessor,
     PartFrameCrafterAttnProcessor,
+    trace_sequence_parallel_event,
 )
 from .modeling_outputs import Transformer1DModelOutput
 
@@ -400,15 +401,29 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         enable_dynamic_embedding_per_block: bool = False,
         global_attn_block_ids: Optional[List[int]] = None,
         global_attn_block_id_range: Optional[List[int]] = None,
-        spatial_global_attn_block_ids: Optional[List[int]] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20],
-        temporal_global_attn_block_ids: Optional[List[int]] = [0, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21],
+        spatial_global_attn_block_ids: Optional[List[int]] = None,
+        temporal_global_attn_block_ids: Optional[List[int]] = None,
+        explicit_axial_roles: Optional[Dict[str, List[int]]] = None,
+        mixing_mode: str = "fgst",
+        enable_training_inference_state_emulation: bool = False,
+        enable_instance_type_embedding: bool = False,
+        enable_motion_type_embedding: bool = False,
+        enable_object_id_embedding: bool = False,
+        max_object_ids: int = 32,
+        enable_camera_time_conditioning: bool = False,
+        camera_condition_dim: int = 25,
+        physics_condition_dim: int = 8,
     ):
         super().__init__()
 
+        legacy_roles_provided = (
+            spatial_global_attn_block_ids is not None
+            or temporal_global_attn_block_ids is not None
+        )
         if spatial_global_attn_block_ids is None:
-            spatial_global_attn_block_ids = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20]
+            spatial_global_attn_block_ids = list(range(0, num_layers, 2))
         if temporal_global_attn_block_ids is None:
-            temporal_global_attn_block_ids = [0, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21]
+            temporal_global_attn_block_ids = list(range(1, num_layers, 2))
 
         print("Initializing PartFrameCrafterDiTModel: ", 
               "num_attention_heads=", num_attention_heads,
@@ -430,11 +445,16 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
               "global_attn_block_id_range=", global_attn_block_id_range,
               "spatial_global_attn_block_ids=", spatial_global_attn_block_ids,
               "temporal_global_attn_block_ids=", temporal_global_attn_block_ids,
+              "mixing_mode=", mixing_mode,
+              "enable_instance_type_embedding=", enable_instance_type_embedding,
+              "enable_object_id_embedding=", enable_object_id_embedding,
+              "enable_camera_time_conditioning=", enable_camera_time_conditioning,
         )
         self.out_channels = in_channels
         self.num_heads = num_attention_heads
         self.inner_dim = width
         self.mlp_ratio = 4.0
+
 
         time_embed_dim, timestep_input_dim = self._set_time_proj(
             "positional",
@@ -483,7 +503,48 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             self.dynamic_embedding_per_block.weight.data.normal_(mean=0.0, std=0.02)
         self.enable_dynamic_embedding_per_block = enable_dynamic_embedding_per_block
 
+        self.enable_instance_type_embedding = enable_instance_type_embedding
+        if enable_instance_type_embedding:
+            print("Using instance type embedding")
+            self.instance_type_embedding = nn.Embedding(2, self.inner_dim)
+            self.instance_type_embedding.weight.data.normal_(mean=0.0, std=0.02)
+
+        self.enable_motion_type_embedding = bool(enable_motion_type_embedding)
+        if self.enable_motion_type_embedding:
+            print("Using physical motion type embedding (static/rigid/deformable)")
+            self.motion_type_embedding = nn.Embedding(3, self.inner_dim)
+            self.motion_type_embedding.weight.data.normal_(mean=0.0, std=0.02)
+
+        self.enable_object_id_embedding = enable_object_id_embedding
+        self.max_object_ids = int(max_object_ids)
+        if enable_object_id_embedding:
+            print("Using object id embedding with max_object_ids =", max_object_ids)
+            self.object_id_embedding = nn.Embedding(self.max_object_ids, self.inner_dim)
+            self.object_id_embedding.weight.data.normal_(mean=0.0, std=0.02)
+
         self.proj_in = nn.Linear(self.config.in_channels, self.inner_dim, bias=True)
+
+        self.enable_camera_time_conditioning = enable_camera_time_conditioning
+        self.camera_condition_dim = int(camera_condition_dim)
+        self.physics_condition_dim = int(physics_condition_dim)
+        if enable_camera_time_conditioning:
+            self.camera_condition_proj = nn.Sequential(
+                nn.LayerNorm(self.camera_condition_dim),
+                nn.Linear(self.camera_condition_dim, self.inner_dim),
+                nn.SiLU(),
+                nn.Linear(self.inner_dim, self.inner_dim),
+            )
+            self.frame_time_proj = nn.Sequential(
+                nn.Linear(1, self.inner_dim),
+                nn.SiLU(),
+                nn.Linear(self.inner_dim, self.inner_dim),
+            )
+            self.physics_condition_proj = nn.Sequential(
+                nn.LayerNorm(self.physics_condition_dim),
+                nn.Linear(self.physics_condition_dim, self.inner_dim),
+                nn.SiLU(),
+                nn.Linear(self.inner_dim, self.inner_dim),
+            )
 
         self.blocks = nn.ModuleList(
             [
@@ -526,13 +587,87 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             spatial_global_attn_block_ids = list(global_attn_block_ids)
         if (not spatial_global_attn_block_ids) and (global_attn_block_id_range is not None):
             spatial_global_attn_block_ids = list(range(global_attn_block_id_range[0], global_attn_block_id_range[1] + 1))
-        
-        self.spatial_global_attn_block_ids = spatial_global_attn_block_ids
-        self.temporal_global_attn_block_ids = temporal_global_attn_block_ids
+
+        if explicit_axial_roles is not None:
+            unknown_roles = set(explicit_axial_roles) - {"spatial", "temporal"}
+            if unknown_roles:
+                raise ValueError(f"Unknown explicit axial roles: {sorted(unknown_roles)}")
+            spatial_global_attn_block_ids = explicit_axial_roles.get("spatial", [])
+            temporal_global_attn_block_ids = explicit_axial_roles.get("temporal", [])
+        elif legacy_roles_provided:
+            logger.warning(
+                "spatial_global_attn_block_ids and temporal_global_attn_block_ids are deprecated; "
+                "use explicit_axial_roles={'spatial': [...], 'temporal': [...]} instead."
+            )
+            # Older released COM4D checkpoints stored temporal roles with layer 0
+            # duplicated from the spatial list and sometimes with num_layers as a
+            # sentinel. Keep those checkpoints loadable while preserving strict
+            # validation for new explicit_axial_roles configs.
+            spatial_legacy = [int(layer) for layer in spatial_global_attn_block_ids]
+            spatial_set = set(spatial_legacy)
+            temporal_legacy = [int(layer) for layer in temporal_global_attn_block_ids]
+            cleaned_temporal = [
+                layer for layer in temporal_legacy
+                if 0 <= layer < num_layers and layer not in spatial_set
+            ]
+            if cleaned_temporal != temporal_legacy:
+                logger.warning(
+                    "Normalized deprecated temporal_global_attn_block_ids from %s to %s "
+                    "for backward-compatible checkpoint loading.",
+                    temporal_legacy,
+                    cleaned_temporal,
+                )
+            spatial_global_attn_block_ids = spatial_legacy
+            temporal_global_attn_block_ids = cleaned_temporal
+
+        def _validated_role_ids(role: str, values: List[int]) -> List[int]:
+            ids = [int(layer) for layer in values]
+            if len(ids) != len(set(ids)):
+                raise ValueError(f"Duplicate layers in {role} axial role: {ids}")
+            invalid = [layer for layer in ids if layer < 0 or layer >= num_layers]
+            if invalid:
+                raise ValueError(
+                    f"{role} axial role contains layers outside [0, {num_layers}): {invalid}"
+                )
+            return ids
+
+        self.spatial_global_attn_block_ids = _validated_role_ids(
+            "spatial", spatial_global_attn_block_ids
+        )
+        spatial_ids = set(self.spatial_global_attn_block_ids)
+        overlapping_ids = spatial_ids.intersection(
+            int(layer) for layer in temporal_global_attn_block_ids
+        )
+        if overlapping_ids:
+            raise ValueError(
+                f"Layers must have exactly one explicit axial role; overlap: {sorted(overlapping_ids)}"
+            )
+        self.temporal_global_attn_block_ids = _validated_role_ids(
+            "temporal", temporal_global_attn_block_ids
+        )
+        self.explicit_axial_roles = {
+            "spatial": list(self.spatial_global_attn_block_ids),
+            "temporal": list(self.temporal_global_attn_block_ids),
+        }
+        self.register_to_config(
+            explicit_axial_roles=dict(self.explicit_axial_roles),
+            spatial_global_attn_block_ids=list(self.spatial_global_attn_block_ids),
+            temporal_global_attn_block_ids=list(self.temporal_global_attn_block_ids),
+        )
+
+        valid_mixing_modes = {"fgst", "iabt"}
+        if mixing_mode not in valid_mixing_modes:
+            raise ValueError(
+                f"Unsupported mixing_mode={mixing_mode!r}; expected one of "
+                f"{sorted(valid_mixing_modes)}."
+            )
 
         self.global_attn_block_ids = []
         self.num_layers = num_layers
-
+        self.mixing_mode = mixing_mode
+        self.enable_training_inference_state_emulation = bool(
+            enable_training_inference_state_emulation
+        )
     def _remove_static_dynamic_embedding(self):
         print("!!! Removing static and dynamic embeddings...")
         if self.enable_static_embedding:
@@ -717,15 +852,245 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
                         attn_processor_dict[f'blocks.{layer_id}.attn{attn_id}.processor'] = TripoSGAttnProcessor2_0()
             self.set_attn_processor(attn_processor_dict)
 
+    @staticmethod
+    def _is_mixing_count(value: Optional[Union[int, torch.Tensor]]) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, int):
+            return value > 1
+        if isinstance(value, torch.Tensor):
+            return bool((value > 1).any().item())
+        return False
+
+    @staticmethod
+    def _as_count_list(value: Union[int, torch.Tensor], fallback_len: int = 1) -> List[int]:
+        if isinstance(value, int):
+            return [int(value)] * fallback_len
+        if isinstance(value, torch.Tensor):
+            return [int(v) for v in value.detach().cpu().reshape(-1).tolist()]
+        raise TypeError(f"Unsupported count type: {type(value)}")
+
+    def _mixing_phase_for_layer(self, layer: int, mixing_mode: str) -> Optional[str]:
+        """Assign one axial role to a block so every DiT block executes once."""
+        if mixing_mode == "fgst":
+            if layer in self.spatial_global_attn_block_ids:
+                return "spatial"
+            if layer in self.temporal_global_attn_block_ids:
+                return "temporal"
+            return None
+
+        return None
+
+    def _build_grid_position_embedding(
+        self,
+        num_frames: Union[int, torch.Tensor],
+        num_parts: Union[int, torch.Tensor],
+        layout: str,
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        frame_counts = self._as_count_list(num_frames)
+        part_counts = self._as_count_list(num_parts, len(frame_counts))
+        if len(part_counts) == 1 and len(frame_counts) > 1:
+            part_counts = part_counts * len(frame_counts)
+        if len(frame_counts) != len(part_counts):
+            raise ValueError(
+                f"num_frames and num_parts must describe the same number of spatio-temporal objects, "
+                f"got {len(frame_counts)} and {len(part_counts)}"
+            )
+
+        embeddings = []
+        for frame_count, part_count in zip(frame_counts, part_counts):
+            if frame_count <= 0 or part_count <= 0:
+                continue
+            if layout != "frame_major":
+                raise NotImplementedError(f"Unsupported spatio-temporal layout: {layout}")
+            pos = None
+            if self.enable_frame_embedding:
+                frame_ids = torch.arange(frame_count, device=device).repeat_interleave(part_count)
+                pos = self.frame_embedding(frame_ids)
+            if self.enable_part_embedding:
+                part_ids = torch.arange(part_count, device=device).repeat(frame_count)
+                part_pos = self.part_embedding(part_ids)
+                pos = part_pos if pos is None else pos + part_pos
+            if pos is not None:
+                embeddings.append(pos)
+        if not embeddings:
+            return None
+        return torch.cat(embeddings, dim=0)
+
+    def _build_object_id_embedding(
+        self,
+        lengths: List[int],
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        if not self.enable_object_id_embedding or not lengths:
+            return None
+        ids = []
+        for object_idx, length in enumerate(lengths):
+            if length <= 0:
+                continue
+            object_id = object_idx % self.max_object_ids
+            ids.append(torch.full((length,), object_id, device=device, dtype=torch.long))
+        if not ids:
+            return None
+        return self.object_id_embedding(torch.cat(ids, dim=0))
+
+    def _build_instance_type_embedding(
+        self,
+        num_frames: Optional[Union[int, torch.Tensor]],
+        num_parts: Optional[Union[int, torch.Tensor]],
+        layout: str,
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        if not self.enable_instance_type_embedding:
+            return None
+        if layout != "frame_major":
+            raise NotImplementedError(f"Unsupported spatio-temporal layout: {layout}")
+
+        frame_counts = self._as_count_list(num_frames) if num_frames is not None else [1]
+        part_counts = self._as_count_list(num_parts, len(frame_counts)) if num_parts is not None else [1] * len(frame_counts)
+        if len(part_counts) == 1 and len(frame_counts) > 1:
+            part_counts = part_counts * len(frame_counts)
+        if len(frame_counts) != len(part_counts):
+            raise ValueError(
+                f"num_frames and num_parts must describe the same number of spatio-temporal objects, "
+                f"got {len(frame_counts)} and {len(part_counts)}"
+            )
+
+        role_ids = []
+        for frame_count, part_count in zip(frame_counts, part_counts):
+            if frame_count <= 0 or part_count <= 0:
+                continue
+            roles = torch.zeros((frame_count, part_count), device=device, dtype=torch.long)
+            if frame_count > 1 and part_count > 1:
+                roles[:, part_count - 1] = 1
+            elif frame_count > 1:
+                roles[:] = 1
+            role_ids.append(roles.reshape(-1))
+        if not role_ids:
+            return None
+        return self.instance_type_embedding(torch.cat(role_ids, dim=0))
+
+    def _apply_fgst_mixing(
+        self,
+        block: DiTBlock,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: Optional[torch.Tensor],
+        temb: torch.Tensor,
+        image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        skip: Optional[torch.Tensor],
+        num_frames: Union[int, torch.Tensor],
+        num_parts: Union[int, torch.Tensor],
+        layout: str,
+        phase: str,
+        attention_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> torch.Tensor:
+        frame_counts = self._as_count_list(num_frames)
+        part_counts = self._as_count_list(num_parts, len(frame_counts))
+        if len(part_counts) == 1 and len(frame_counts) > 1:
+            part_counts = part_counts * len(frame_counts)
+        if len(frame_counts) != len(part_counts):
+            raise ValueError(
+                f"num_frames and num_parts must describe the same number of spatio-temporal objects, "
+                f"got {len(frame_counts)} and {len(part_counts)}"
+            )
+        if layout != "frame_major":
+            raise NotImplementedError(f"Unsupported spatio-temporal layout: {layout}")
+
+        def _slice_optional(tensor: Optional[torch.Tensor], start: int, end: int) -> Optional[torch.Tensor]:
+            return None if tensor is None else tensor[start:end]
+
+        def _phase_attention_kwargs(*, phase_num_parts: int, phase_num_frames: int) -> Dict[str, Any]:
+            kwargs = dict(attention_kwargs or {})
+            kwargs["num_parts"] = phase_num_parts
+            kwargs["num_frames"] = phase_num_frames
+            return kwargs
+
+        def _spatial_phase() -> torch.Tensor:
+            trace_sequence_parallel_event("transformer.inference_spatial_phase_enter", hidden_states)
+            offset = 0
+            chunks = []
+            for frame_count, part_count in zip(frame_counts, part_counts):
+                total = frame_count * part_count
+                for frame_idx in range(frame_count):
+                    start = offset + frame_idx * part_count
+                    end = start + part_count
+                    trace_sequence_parallel_event("transformer.inference_spatial_block_call", hidden_states[start:end], frame_idx=frame_idx, part_count=part_count)
+                    chunks.append(block(
+                        hidden_states[start:end],
+                        encoder_hidden_states=_slice_optional(encoder_hidden_states, start, end),
+                        temb=temb[start:end],
+                        image_rotary_emb=image_rotary_emb,
+                        skip=_slice_optional(skip, start, end),
+                        attention_kwargs=_phase_attention_kwargs(phase_num_parts=part_count, phase_num_frames=1),
+                    ))
+                offset += total
+            return torch.cat(chunks, dim=0)
+
+        def _temporal_phase() -> torch.Tensor:
+            trace_sequence_parallel_event("transformer.inference_temporal_phase_enter", hidden_states)
+            offset = 0
+            chunks = []
+            for frame_count, part_count in zip(frame_counts, part_counts):
+                total = frame_count * part_count
+                obj_state = hidden_states[offset:offset + total].reshape(frame_count, part_count, *hidden_states.shape[1:])
+                obj_temb = temb[offset:offset + total].reshape(frame_count, part_count, *temb.shape[1:])
+                obj_enc = (
+                    None
+                    if encoder_hidden_states is None
+                    else encoder_hidden_states[offset:offset + total].reshape(
+                        frame_count, part_count, *encoder_hidden_states.shape[1:]
+                    )
+                )
+                obj_skip = (
+                    None
+                    if skip is None
+                    else skip[offset:offset + total].reshape(frame_count, part_count, *skip.shape[1:])
+                )
+                part_chunks = []
+                for part_idx in range(part_count):
+                    trace_sequence_parallel_event("transformer.inference_temporal_block_call", obj_state[:, part_idx], part_idx=part_idx, frame_count=frame_count)
+                    part_chunks.append(block(
+                        obj_state[:, part_idx].contiguous(),
+                        encoder_hidden_states=None if obj_enc is None else obj_enc[:, part_idx].contiguous(),
+                        temb=obj_temb[:, part_idx].contiguous(),
+                        image_rotary_emb=image_rotary_emb,
+                        skip=None if obj_skip is None else obj_skip[:, part_idx].contiguous(),
+                        attention_kwargs=_phase_attention_kwargs(phase_num_parts=1, phase_num_frames=frame_count),
+                    ))
+                chunks.append(torch.stack(part_chunks, dim=1).reshape(total, *hidden_states.shape[1:]))
+                offset += total
+            return torch.cat(chunks, dim=0)
+
+        if phase == "spatial":
+            return _spatial_phase()
+        if phase == "temporal":
+            return _temporal_phase()
+        raise ValueError(f"Unsupported inference-emulation phase: {phase}")
+
+
+
+
+
+
     def forward(
         self,
         hidden_states: Optional[torch.Tensor],
         timestep: Union[int, float, torch.LongTensor],
         encoder_hidden_states: Optional[torch.Tensor] = None,
+        encoder_hidden_states_temporal: Optional[torch.Tensor] = None,
+        encoder_hidden_states_spatial: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         attention_kwargs: Optional[Dict[str, Any]] = None,
+        camera_params: Optional[torch.Tensor] = None,
+        frame_time: Optional[torch.Tensor] = None,
+        has_camera: Optional[torch.Tensor] = None,
+        physics_context: Optional[torch.Tensor] = None,
+        motion_type_ids: Optional[torch.Tensor] = None,
         force_add_static_embedding: bool = False,
         force_add_dynamic_embedding: bool = False,
+        return_representation_features: bool = False,
+        representation_feature_block_ids: Optional[List[int]] = None,
         return_dict: bool = True,
     ):
         """
@@ -741,6 +1106,19 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         return_dict: bool
             Whether to return a dictionary.
         """
+
+        matrix_training = (attention_kwargs or {}).get("inference_matrix")
+        if matrix_training is not None:
+            from ...utils.inference_matrix_training import matrix_training_forward
+
+            if return_representation_features:
+                raise ValueError("inference_matrix does not support representation auxiliaries")
+            sample = matrix_training_forward(
+                self, hidden_states, timestep,
+                encoder_hidden_states_temporal if encoder_hidden_states_temporal is not None else encoder_hidden_states,
+                encoder_hidden_states_spatial, matrix_training,
+            )
+            return Transformer1DModelOutput(sample=sample) if return_dict else (sample,)
 
         if attention_kwargs is not None:
             attention_kwargs = attention_kwargs.copy()
@@ -776,14 +1154,37 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
             attention_kwargs = {}
         num_frames_kw = attention_kwargs.get("num_frames", None)
         num_parts_kw = attention_kwargs.get("num_parts", None)
+        mixing_mode = attention_kwargs.get("mixing_mode", getattr(self, "mixing_mode", "fgst"))
+        if mixing_mode not in {"fgst", "iabt"}:
+            raise ValueError(
+                f"Unsupported mixing_mode={mixing_mode!r}; expected 'fgst' or 'iabt'."
+            )
+        # Non-physics batches and ordinary validation retain the FGST path.
+        if mixing_mode == "iabt":
+            mixing_mode = "fgst"
+        if self.training and self.enable_training_inference_state_emulation:
+            mixing_mode = "fgst"
+        mixing_layout = attention_kwargs.get("layout", "frame_major")
+        mixing_active = (
+            mixing_mode == "fgst"
+            and self._is_mixing_count(num_frames_kw)
+            and self._is_mixing_count(num_parts_kw)
+        )
         use_frame_embed = self.enable_frame_embedding and (num_frames_kw is not None) and (
             (isinstance(num_frames_kw, int) and num_frames_kw > 1) or (isinstance(num_frames_kw, torch.Tensor) and (num_frames_kw > 1).any())
         )
         use_part_embed = self.enable_part_embedding and (num_parts_kw is not None) and (
-            isinstance(num_parts_kw, int) and num_parts_kw > 1) or (isinstance(num_parts_kw, torch.Tensor) and (num_parts_kw > 1).any()
+            (isinstance(num_parts_kw, int) and num_parts_kw > 1) or (isinstance(num_parts_kw, torch.Tensor) and (num_parts_kw > 1).any())
         )
         used_embed = None
-        if use_frame_embed:
+        if mixing_active:
+            used_embed = self._build_grid_position_embedding(
+                num_frames_kw,
+                num_parts_kw,
+                mixing_layout,
+                hidden_states.device,
+            )
+        elif use_frame_embed:
             if isinstance(num_frames_kw, torch.Tensor):
                 embs = []
                 for nf in num_frames_kw:
@@ -806,13 +1207,90 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         if used_embed is not None:
             hidden_states = hidden_states + used_embed.unsqueeze(dim=1)
 
+        if self.enable_instance_type_embedding:
+            type_embed = self._build_instance_type_embedding(
+                num_frames_kw,
+                num_parts_kw,
+                mixing_layout,
+                hidden_states.device,
+            )
+            if type_embed is not None and type_embed.shape[0] == hidden_states.shape[0]:
+                hidden_states = hidden_states + type_embed.unsqueeze(dim=1)
+
+        if self.enable_motion_type_embedding:
+            if motion_type_ids is None:
+                motion_type_ids = torch.full(
+                    (hidden_states.shape[0],), 2, device=hidden_states.device, dtype=torch.long
+                )
+            motion_type_ids = motion_type_ids.to(hidden_states.device, torch.long).reshape(-1)
+            if motion_type_ids.shape[0] != hidden_states.shape[0]:
+                raise ValueError(
+                    f"motion_type_ids has {motion_type_ids.shape[0]} entries for "
+                    f"{hidden_states.shape[0]} latent banks"
+                )
+            hidden_states = hidden_states + self.motion_type_embedding(motion_type_ids).unsqueeze(1)
+
+        if self.enable_object_id_embedding:
+            object_lengths = None
+            if mixing_active:
+                frame_counts = self._as_count_list(num_frames_kw)
+                part_counts = self._as_count_list(num_parts_kw, len(frame_counts))
+                if len(part_counts) == 1 and len(frame_counts) > 1:
+                    part_counts = part_counts * len(frame_counts)
+                object_lengths = [f * p for f, p in zip(frame_counts, part_counts)]
+            elif num_frames_kw is not None and self._is_mixing_count(num_frames_kw):
+                object_lengths = self._as_count_list(num_frames_kw)
+            elif num_parts_kw is not None and self._is_mixing_count(num_parts_kw):
+                if isinstance(num_parts_kw, int):
+                    group_count = max(hidden_states.shape[0] // int(num_parts_kw), 1)
+                    object_lengths = [int(num_parts_kw)] * group_count
+                else:
+                    object_lengths = self._as_count_list(num_parts_kw)
+            if object_lengths is not None:
+                object_embed = self._build_object_id_embedding(object_lengths, hidden_states.device)
+                if object_embed is not None and object_embed.shape[0] == hidden_states.shape[0]:
+                    hidden_states = hidden_states + object_embed.unsqueeze(dim=1)
+
+        if self.enable_camera_time_conditioning:
+            cond = None
+            if camera_params is not None:
+                camera_params = camera_params.to(device=hidden_states.device, dtype=hidden_states.dtype)
+                if camera_params.ndim == 1:
+                    camera_params = camera_params.unsqueeze(0)
+                if camera_params.shape[-1] != self.camera_condition_dim:
+                    raise ValueError(
+                        f"camera_params last dim must be {self.camera_condition_dim}, got {camera_params.shape[-1]}"
+                    )
+                cam_cond = self.camera_condition_proj(camera_params)
+                if has_camera is not None:
+                    cam_mask = has_camera.to(device=hidden_states.device, dtype=hidden_states.dtype).reshape(-1, 1)
+                    cam_cond = cam_cond * cam_mask
+                cond = cam_cond if cond is None else cond + cam_cond
+            if frame_time is not None:
+                frame_time = frame_time.to(device=hidden_states.device, dtype=hidden_states.dtype).reshape(-1, 1)
+                time_cond = self.frame_time_proj(frame_time)
+                cond = time_cond if cond is None else cond + time_cond
+            if physics_context is not None:
+                physics_context = physics_context.to(device=hidden_states.device, dtype=hidden_states.dtype)
+                if physics_context.ndim == 1:
+                    physics_context = physics_context.unsqueeze(0)
+                if physics_context.shape[-1] != self.physics_condition_dim:
+                    raise ValueError(
+                        f"physics_context last dim must be {self.physics_condition_dim}, got {physics_context.shape[-1]}"
+                    )
+                phys_cond = self.physics_condition_proj(physics_context)
+                cond = phys_cond if cond is None else cond + phys_cond
+            if cond is not None:
+                hidden_states = hidden_states + cond.unsqueeze(1)
+
         # Add static or dynamic embedding depending on kwargs
-        use_static_embed = self.enable_static_embedding and (num_parts_kw is not None) and (
-            isinstance(num_parts_kw, int) and num_parts_kw > 1) or (isinstance(num_parts_kw, torch.Tensor) and (num_parts_kw > 1).any()
+        use_static_embed = (not mixing_active) and self.enable_static_embedding and (num_parts_kw is not None) and (
+            (isinstance(num_parts_kw, int) and num_parts_kw > 1) or (isinstance(num_parts_kw, torch.Tensor) and (num_parts_kw > 1).any())
         )
-        use_dynamic_embed = self.enable_dynamic_embedding and (num_frames_kw is not None) and (
+        use_dynamic_embed = self.enable_dynamic_embedding and (
+            mixing_active or ((num_frames_kw is not None) and (
             (isinstance(num_frames_kw, int) and num_frames_kw > 1) or (isinstance(num_frames_kw, torch.Tensor) and (num_frames_kw > 1).any())
-        ) 
+        )))
 
         if force_add_static_embedding or (self.enable_static_embedding and use_static_embed and not self.enable_static_embedding_per_block):
             # print("Adding static embedding")
@@ -826,8 +1304,25 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         # prepare negative encoder_hidden_states
         negative_encoder_hidden_states = torch.zeros_like(encoder_hidden_states) if encoder_hidden_states is not None else None
 
+        trace_sequence_parallel_event(
+            "transformer.forward_before_blocks",
+            hidden_states,
+            mixing_mode=mixing_mode,
+            mixing_active=mixing_active,
+            global_attn_block_ids=list(self.global_attn_block_ids),
+        )
         skips = []
+        representation_feature_ids = set(int(layer) for layer in (representation_feature_block_ids or []))
+        representation_features: Optional[Dict[int, torch.Tensor]] = {} if return_representation_features else None
         for layer, block in enumerate(self.blocks):
+            if layer == 0 or layer in self.global_attn_block_ids:
+                trace_sequence_parallel_event(
+                    "transformer.block_enter",
+                    hidden_states,
+                    layer=layer,
+                    is_global=layer in self.global_attn_block_ids,
+                    mixing_mode=mixing_mode,
+                )
             skip = None if layer <= self.config.num_layers // 2 else skips.pop()
             if (
                 (not self.enable_local_cross_attn)
@@ -860,7 +1355,92 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
                 dynamic_embed = self.dynamic_embedding_per_block(torch.tensor([layer] * hidden_states.shape[0], device=hidden_states.device))
                 hidden_states = hidden_states + dynamic_embed.unsqueeze(dim=1)
 
-            if self.training and self.gradient_checkpointing:
+            if (
+                mixing_active
+                and mixing_mode == "fgst"
+                and (layer in self.global_attn_block_ids)
+            ):
+                trace_sequence_parallel_event(
+                    "transformer.fgst_enter",
+                    hidden_states,
+                    layer=layer,
+                    has_attention_kwargs=input_attention_kwargs is not None,
+                )
+                emulation_phase = self._mixing_phase_for_layer(layer, mixing_mode)
+                if self.enable_global_cross_attn:
+                    if emulation_phase == "spatial" and encoder_hidden_states_spatial is not None:
+                        input_encoder_hidden_states = encoder_hidden_states_spatial
+                    elif emulation_phase == "temporal" and encoder_hidden_states_temporal is not None:
+                        input_encoder_hidden_states = encoder_hidden_states_temporal
+
+                if emulation_phase is None:
+                    hidden_states = block(
+                        hidden_states,
+                        encoder_hidden_states=input_encoder_hidden_states,
+                        temb=temb,
+                        image_rotary_emb=image_rotary_emb,
+                        skip=skip,
+                        attention_kwargs=input_attention_kwargs,
+                    )
+                elif self.training and self.gradient_checkpointing:
+                    skip_is_none = skip is None
+                    skip_input = hidden_states.new_empty(0) if skip_is_none else skip
+
+                    def custom_fgst_mixing(
+                        local_hidden_states: torch.Tensor,
+                        local_temb: torch.Tensor,
+                        local_encoder_hidden_states: Optional[torch.Tensor],
+                        local_skip: torch.Tensor,
+                        *,
+                        local_block: DiTBlock = block,
+                        local_image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = image_rotary_emb,
+                        local_num_frames: Union[int, torch.Tensor] = num_frames_kw,
+                        local_num_parts: Union[int, torch.Tensor] = num_parts_kw,
+                        local_layout: str = mixing_layout,
+                        local_phase: str = emulation_phase,
+                        local_skip_is_none: bool = skip_is_none,
+                        local_attention_kwargs: Optional[Dict[str, Any]] = input_attention_kwargs,
+                    ) -> torch.Tensor:
+                        return self._apply_fgst_mixing(
+                            block=local_block,
+                            hidden_states=local_hidden_states,
+                            encoder_hidden_states=local_encoder_hidden_states,
+                            temb=local_temb,
+                            image_rotary_emb=local_image_rotary_emb,
+                            skip=None if local_skip_is_none else local_skip,
+                            num_frames=local_num_frames,
+                            num_parts=local_num_parts,
+                            layout=local_layout,
+                            phase=local_phase,
+                            attention_kwargs=local_attention_kwargs,
+                        )
+
+                    ckpt_kwargs: Dict[str, Any] = (
+                        {"use_reentrant": False} if is_torch_version(">=", "1.11.0") else {}
+                    )
+                    hidden_states = torch.utils.checkpoint.checkpoint(
+                        custom_fgst_mixing,
+                        hidden_states,
+                        temb,
+                        input_encoder_hidden_states,
+                        skip_input,
+                        **ckpt_kwargs,
+                    )
+                else:
+                    hidden_states = self._apply_fgst_mixing(
+                        block=block,
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=input_encoder_hidden_states,
+                        temb=temb,
+                        image_rotary_emb=image_rotary_emb,
+                        skip=skip,
+                        num_frames=num_frames_kw,
+                        num_parts=num_parts_kw,
+                        layout=mixing_layout,
+                        phase=emulation_phase,
+                        attention_kwargs=input_attention_kwargs,
+                    )
+            elif self.training and self.gradient_checkpointing:
 
                 def create_custom_forward(module):
                     def custom_forward(*inputs):
@@ -891,6 +1471,9 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
                     attention_kwargs=input_attention_kwargs,
                 )  # (N, T+1, D)
 
+            if representation_features is not None and layer in representation_feature_ids:
+                representation_features[int(layer)] = hidden_states[:, 1:].mean(dim=1)
+
             if layer < self.config.num_layers // 2:
                 skips.append(hidden_states)
 
@@ -906,7 +1489,10 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         if not return_dict:
             return (hidden_states,)
 
-        return Transformer1DModelOutput(sample=hidden_states)
+        return Transformer1DModelOutput(
+            sample=hidden_states,
+            representation_features=representation_features,
+        )
     
     def forward_1(
         self,
@@ -916,6 +1502,10 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         encoder_hidden_states_masked: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         attention_kwargs: Optional[Dict[str, Any]] = None,
+        camera_params: Optional[torch.Tensor] = None,
+        frame_time: Optional[torch.Tensor] = None,
+        has_camera: Optional[torch.Tensor] = None,
+        physics_context: Optional[torch.Tensor] = None,
         force_add_static_embedding: bool = False,
         force_add_dynamic_embedding: bool = False,
         return_dict: bool = True,
@@ -997,6 +1587,38 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
 
         if used_embed is not None:
             hidden_states = hidden_states + used_embed.unsqueeze(dim=1)
+
+        if self.enable_camera_time_conditioning:
+            cond = None
+            if camera_params is not None:
+                camera_params = camera_params.to(device=hidden_states.device, dtype=hidden_states.dtype)
+                if camera_params.ndim == 1:
+                    camera_params = camera_params.unsqueeze(0)
+                if camera_params.shape[-1] != self.camera_condition_dim:
+                    raise ValueError(
+                        f"camera_params last dim must be {self.camera_condition_dim}, got {camera_params.shape[-1]}"
+                    )
+                cam_cond = self.camera_condition_proj(camera_params)
+                if has_camera is not None:
+                    cam_mask = has_camera.to(device=hidden_states.device, dtype=hidden_states.dtype).reshape(-1, 1)
+                    cam_cond = cam_cond * cam_mask
+                cond = cam_cond if cond is None else cond + cam_cond
+            if frame_time is not None:
+                frame_time = frame_time.to(device=hidden_states.device, dtype=hidden_states.dtype).reshape(-1, 1)
+                time_cond = self.frame_time_proj(frame_time)
+                cond = time_cond if cond is None else cond + time_cond
+            if physics_context is not None:
+                physics_context = physics_context.to(device=hidden_states.device, dtype=hidden_states.dtype)
+                if physics_context.ndim == 1:
+                    physics_context = physics_context.unsqueeze(0)
+                if physics_context.shape[-1] != self.physics_condition_dim:
+                    raise ValueError(
+                        f"physics_context last dim must be {self.physics_condition_dim}, got {physics_context.shape[-1]}"
+                    )
+                phys_cond = self.physics_condition_proj(physics_context)
+                cond = phys_cond if cond is None else cond + phys_cond
+            if cond is not None:
+                hidden_states = hidden_states + cond.unsqueeze(1)
 
         # Add static or dynamic embedding depending on kwargs
         use_static_embed = self.enable_static_embedding and (num_parts_kw is not None) and (
@@ -1129,10 +1751,21 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         dynamic_count: Optional[int] = None,
         return_dict: bool = True,
         cutoff: Optional[bool] = False,
+        spatial_cutoff: Optional[bool] = None,
+        temporal_cutoff: Optional[bool] = None,
     ):
         # M: Spatial dimension, e.g. number of parts
         # N: Temporal dimension, e.g. number of frames
         M, N, T, _ = hidden_states_matrix.shape
+        if self.enable_frame_embedding and N > self.frame_embedding.num_embeddings:
+            raise ValueError(
+                f"Matrix context has {N} frames including history, but the model has "
+                f"{self.frame_embedding.num_embeddings} frame embeddings"
+            )
+        if spatial_cutoff is None:
+            spatial_cutoff = bool(cutoff)
+        if temporal_cutoff is None:
+            temporal_cutoff = bool(cutoff)
 
         temb = self.time_embed(timestep).to(hidden_states_matrix.dtype)
 
@@ -1178,57 +1811,75 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
 
         skips = defaultdict(list)
 
+        def run_block(block, states, condition, time_embedding, skip, kwargs):
+            matrix_processors = (block.attn1.processor, block.attn2.processor)
+            def apply(states, condition, time_embedding, skip):
+                previous = (block.attn1.processor, block.attn2.processor)
+                try:
+                    block.attn1.set_processor(matrix_processors[0])
+                    block.attn2.set_processor(matrix_processors[1])
+                    return block(
+                        states, encoder_hidden_states=condition, temb=time_embedding,
+                        image_rotary_emb=image_rotary_emb, skip=skip,
+                        attention_kwargs=kwargs,
+                    )
+                finally:
+                    block.attn1.set_processor(previous[0])
+                    block.attn2.set_processor(previous[1])
+            if self.training and self.gradient_checkpointing and torch.is_grad_enabled():
+                return torch.utils.checkpoint.checkpoint(
+                    apply, states, condition, time_embedding, skip, use_reentrant=False,
+                )
+            return apply(states, condition, time_embedding, skip)
+
         for layer, block in enumerate(self.blocks):
             self.set_block_attn_processor(layer, PartFrameCrafterAttnProcessor())
 
             if layer in self.spatial_global_attn_block_ids:
 
+                columns = []
                 for col in range(N):
                     hidden_states = hidden_states_matrix[:, col, :, :]  # (M, T+1, D)
                     encoder_hidden_states = encoder_hidden_states_matrix_spatial[:, col, :, :]
                     
-                    hidden_states = block(
-                        hidden_states,
-                        encoder_hidden_states=encoder_hidden_states,
-                        temb=temb[:, col, :, :],
-                        image_rotary_emb=image_rotary_emb,
-                        skip=None if layer <= self.config.num_layers // 2 else skips[f"spatial_{col}"].pop(),
-                        attention_kwargs={"num_parts": M if not cutoff else None, "num_frames": None},
+                    hidden_states = run_block(
+                        block, hidden_states, encoder_hidden_states, temb[:, col, :, :],
+                        None if layer <= self.config.num_layers // 2 else skips[f"spatial_{col}"].pop(),
+                        {"num_parts": M if not spatial_cutoff else None, "num_frames": None},
                     )
 
                     if layer < self.config.num_layers // 2:
                         skips[f"spatial_{col}"].append(hidden_states)
 
-                    hidden_states_matrix[:, col, :, :] = hidden_states
+                    columns.append(hidden_states)
+                hidden_states_matrix = torch.stack(columns, dim=1)
 
                 continue
 
             # temporal block
+            rows = []
             for row in range(M):
                 hidden_states = hidden_states_matrix[row, :, :, :]  # (N, T+1, D)
                 encoder_hidden_states = encoder_hidden_states_matrix_temporal[row, :, :, :]
 
-                hidden_states = block(
-                    hidden_states,
-                    encoder_hidden_states=encoder_hidden_states,
-                    temb=temb[row, :, :, :],
-                    image_rotary_emb=image_rotary_emb,
-                    skip=None if layer <= self.config.num_layers // 2 else skips[f"temporal_{row}"].pop(),
-                    attention_kwargs={"num_parts": None, "num_frames": (None if row < static_count else N)},
+                hidden_states = run_block(
+                    block, hidden_states, encoder_hidden_states, temb[row, :, :, :],
+                    None if layer <= self.config.num_layers // 2 else skips[f"temporal_{row}"].pop(),
+                    {"num_parts": None, "num_frames": (None if row < static_count or temporal_cutoff else N)},
                 )
 
                 if layer < self.config.num_layers // 2:
                     skips[f"temporal_{row}"].append(hidden_states)
 
-                hidden_states_matrix[row, :, :, :] = hidden_states    
+                rows.append(hidden_states)
+            hidden_states_matrix = torch.stack(rows, dim=0)
 
-        hidden_states_matrix_ = hidden_states_matrix.clone()
-        hidden_states_matrix = torch.zeros((M, N, T, self.out_channels), dtype=hidden_states_matrix_.dtype, device=hidden_states_matrix_.device)
 
-        # final layer
-        for i in range(M):
-            hidden_states_matrix_[i] = self.norm_out(hidden_states_matrix_[i])
-            hidden_states_matrix[i] = self.proj_out(hidden_states_matrix_[i][:, -T:])
+        # Avoid modifying views saved for backward; this path is also used in training.
+        hidden_states_matrix = torch.stack([
+            self.proj_out(self.norm_out(hidden_states_matrix[i])[:, -T:])
+            for i in range(M)
+        ])
 
         if not return_dict:
             return (hidden_states_matrix,)
@@ -1496,369 +2147,6 @@ class PartFrameCrafterDiTModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
         hidden_states = self.norm_out(hidden_states_dynamic)
         hidden_states = hidden_states[:, -T:]  # (N, T, D)
         hidden_states = self.proj_out(hidden_states)
-
-        if not return_dict:
-            return (hidden_states,)
-
-        return Transformer1DModelOutput(sample=hidden_states)
-
-    def forward_spatial_temporal_history(
-        self,
-        hidden_states: torch.Tensor,
-        timestep: Union[int, float, torch.LongTensor, torch.Tensor],
-        encoder_hidden_states: Optional[torch.Tensor] = None,
-        *,
-        static_count: int,
-        dynamic_count: int,
-        spatial_static_encoder_states: Optional[torch.Tensor] = None,
-        spatial_dynamic_encoder_states: Optional[torch.Tensor] = None,
-        temporal_history_latents: Optional[torch.Tensor] = None,
-        temporal_history_encoder_states: Optional[torch.Tensor] = None,
-        temporal_dynamic_encoder_states: Optional[torch.Tensor] = None,
-        attention_kwargs: Optional[Dict[str, Any]] = None,
-        spatial_attention_kwargs: Optional[Dict[str, Any]] = None,
-        temporal_attention_kwargs: Optional[Dict[str, Any]] = None,
-        return_dict: bool = True,
-    ):
-        """Run a transformer pass alternating spatial and temporal conditioning blocks."""
-
-        if dynamic_count <= 0:
-            raise ValueError("dynamic_count must be positive")
-        if static_count < 0:
-            raise ValueError("static_count must be non-negative")
-
-        if attention_kwargs is not None:
-            attention_kwargs = attention_kwargs.copy()
-            lora_scale = attention_kwargs.pop("scale", 1.0)
-        else:
-            attention_kwargs = {}
-            lora_scale = 1.0
-
-        if USE_PEFT_BACKEND:
-            scale_lora_layers(self, lora_scale)
-        elif lora_scale != 1.0:
-            logger.warning(
-                "Passing `scale` via `attention_kwargs` when not using the PEFT backend is ineffective."
-            )
-
-        device = hidden_states.device
-        dtype = hidden_states.dtype
-        latent_token_count = hidden_states.shape[1]
-
-        per_branch = static_count + dynamic_count
-        if per_branch <= 0:
-            raise ValueError("per-branch size must be positive")
-        if hidden_states.shape[0] % per_branch != 0:
-            raise ValueError(
-                f"Batch dimension {hidden_states.shape[0]} incompatible with static_count={static_count} and dynamic_count={dynamic_count}"
-            )
-        cfg_factor = hidden_states.shape[0] // per_branch
-
-        def _split_branches(tensor: Optional[torch.Tensor]) -> List[Optional[torch.Tensor]]:
-            if tensor is None:
-                return [None] * cfg_factor
-            chunks: List[torch.Tensor] = []
-            for idx in range(cfg_factor):
-                start = idx * per_branch
-                end = start + per_branch
-                chunks.append(tensor[start:end].clone())
-            return chunks
-
-        temb = self._compute_time_embeddings(timestep, hidden_states.shape[0], dtype, device)
-        hidden_states = self.proj_in(hidden_states)
-        hidden_states = torch.cat([temb, hidden_states], dim=1)
-
-        branch_states = _split_branches(hidden_states)
-        branch_tem = _split_branches(temb)
-        branch_enc = _split_branches(encoder_hidden_states)
-
-        def _prepare_branch_tensor(
-            tensor: Optional[torch.Tensor],
-            expected_count: int,
-        ) -> List[Optional[torch.Tensor]]:
-            if tensor is None:
-                if expected_count == 0:
-                    return [None] * cfg_factor
-                raise ValueError("Missing encoder states for required branch dimension")
-            if tensor.shape[0] != cfg_factor:
-                raise ValueError(
-                    f"Expected {cfg_factor} branches, got tensor with shape {tensor.shape}"
-                )
-            if tensor.shape[1] != expected_count:
-                raise ValueError(
-                    f"Expected second dimension {expected_count}, got {tensor.shape}"
-                )
-            return [tensor[idx].to(device=device) for idx in range(cfg_factor)]
-
-        spatial_static_branches = _prepare_branch_tensor(
-            spatial_static_encoder_states, static_count
-        )
-        spatial_dynamic_branches = _prepare_branch_tensor(
-            spatial_dynamic_encoder_states, dynamic_count
-        )
-
-        history_count = int(temporal_history_latents.shape[0]) if temporal_history_latents is not None else 0
-        if history_count > 0:
-            history_latents = temporal_history_latents.to(device=device, dtype=dtype)
-            history_hidden = self.proj_in(history_latents)
-            if torch.is_tensor(timestep):
-                base_timestep = timestep.reshape(-1)[0].detach().clone().to(device=device)
-            else:
-                base_timestep = torch.tensor(timestep, device=device)
-            history_tem = self._compute_time_embeddings(base_timestep, history_count, dtype, device)
-            history_hidden = torch.cat([history_tem, history_hidden], dim=1)
-        else:
-            history_hidden = None
-            history_tem = None
-
-        temporal_history_branches = _prepare_branch_tensor(
-            temporal_history_encoder_states, history_count
-        )
-        temporal_dynamic_branches = _prepare_branch_tensor(
-            temporal_dynamic_encoder_states, dynamic_count
-        )
-
-        branch_history_hidden: List[Optional[torch.Tensor]] = [
-            history_hidden.clone() if history_hidden is not None else None
-            for _ in range(cfg_factor)
-        ]
-
-        def _build_block_kwargs(
-            block: DiTBlock,
-            base: Optional[Dict[str, Any]],
-            override: Optional[Dict[str, Any]] = None,
-        ) -> Optional[Dict[str, Any]]:
-            if base is None and override is None:
-                return None
-            merged: Dict[str, Any] = {}
-            if base is not None:
-                merged.update(base)
-            if override is not None:
-                merged.update(override)
-            processor = getattr(block.attn1, "processor", None)
-            if not isinstance(processor, PartFrameCrafterAttnProcessor):
-                merged.pop("num_parts", None)
-                merged.pop("num_frames", None)
-            return merged or None
-
-        def _build_block_kwargs(
-            block: DiTBlock,
-            base_kwargs: Optional[Dict[str, Any]],
-            override_kwargs: Optional[Dict[str, Any]] = None,
-        ) -> Optional[Dict[str, Any]]:
-            if base_kwargs is None and override_kwargs is None:
-                return None
-            merged: Dict[str, Any] = {}
-            if base_kwargs is not None:
-                merged.update(base_kwargs)
-            if override_kwargs is not None:
-                merged.update(override_kwargs)
-            processor = getattr(block.attn1, "processor", None)
-            if not isinstance(processor, PartFrameCrafterAttnProcessor):
-                merged.pop("num_parts", None)
-                merged.pop("num_frames", None)
-            return merged or None
-
-        branch_skips: List[List[torch.Tensor]] = [[] for _ in range(cfg_factor)]
-
-        spatial_layers = set(getattr(self, "spatial_global_attn_block_ids", []) or [])
-        temporal_layers = set(getattr(self, "temporal_global_attn_block_ids", []) or [])
-        active_global_ids = spatial_layers | temporal_layers
-
-        def _apply_spatial_block(
-            branch_idx: int,
-            block: DiTBlock,
-            block_attention: Optional[Dict[str, Any]],
-            state: torch.Tensor,
-            temb_branch: torch.Tensor,
-            skip_branch: Optional[torch.Tensor],
-        ) -> torch.Tensor:
-            if state.shape[0] == 0:
-                return state
-
-            print("Applying spatial block on branch", branch_idx, "with static_count =", static_count, "and dynamic_count =", dynamic_count, state.shape)
-
-            static_enc = spatial_static_branches[branch_idx]
-            dynamic_enc = spatial_dynamic_branches[branch_idx]
-            num_static = static_count
-            num_dynamic = dynamic_count
-
-            new_state = state.clone()
-            for dyn_idx in range(num_dynamic):
-                frame_state = torch.cat(
-                    [state[:num_static], state[num_static + dyn_idx : num_static + dyn_idx + 1]], dim=0
-                )
-                frame_tem = torch.cat(
-                    [temb_branch[:num_static], temb_branch[num_static + dyn_idx : num_static + dyn_idx + 1]], dim=0
-                )
-                if skip_branch is not None:
-                    frame_skip = torch.cat(
-                        [skip_branch[:num_static], skip_branch[num_static + dyn_idx : num_static + dyn_idx + 1]],
-                        dim=0,
-                    )
-                else:
-                    frame_skip = None
-
-                enc_segments: List[torch.Tensor] = []
-                if static_enc is not None and num_static > 0:
-                    enc_segments.append(static_enc)
-                if dynamic_enc is not None:
-                    enc_segments.append(dynamic_enc[dyn_idx : dyn_idx + 1])
-                block_enc = torch.cat(enc_segments, dim=0) if enc_segments else None
-
-                local_kwargs = {"num_parts": max(1, num_static + 1), "num_frames": 1}
-                block_kwargs = _build_block_kwargs(block, block_attention, local_kwargs)
-
-                print("\nSpatial block forward pass:", frame_state.shape, 
-                      "\ntemb.shape", frame_tem.shape,
-                      "\nskip.shape" if frame_skip is not None else "skip=None",
-                      "\nblock_enc.shape" if block_enc is not None else "block_enc=None",
-                      "\nblock_kwargs", block_kwargs,
-                )
-                
-                updated_pair = block(
-                    frame_state,
-                    encoder_hidden_states=block_enc,
-                    temb=frame_tem,
-                    skip=frame_skip,
-                    attention_kwargs=block_kwargs,
-                )
-
-                new_state[num_static + dyn_idx : num_static + dyn_idx + 1] = updated_pair[num_static:]
-
-            new_state[:num_static] = state[:num_static]
-            return new_state
-
-        def _apply_temporal_block(
-            branch_idx: int,
-            block: DiTBlock,
-            block_attention: Optional[Dict[str, Any]],
-            state: torch.Tensor,
-            temb_branch: torch.Tensor,
-            skip_branch: Optional[torch.Tensor],
-        ) -> torch.Tensor:
-            new_state = state.clone()
-
-            dynamic_history_enc = temporal_history_branches[branch_idx]
-            dynamic_current_enc = temporal_dynamic_branches[branch_idx]
-
-            current_history = branch_history_hidden[branch_idx]
-            history_len = current_history.shape[0] if current_history is not None else 0
-
-            if dynamic_count == 0 and history_len == 0:
-                return new_state
-
-            segments_state: List[torch.Tensor] = []
-            segments_tem: List[torch.Tensor] = []
-            segments_enc: List[torch.Tensor] = []
-
-            if current_history is not None and history_len > 0:
-                segments_state.append(current_history)
-                segments_tem.append(history_tem)
-                if dynamic_history_enc is not None:
-                    segments_enc.append(dynamic_history_enc)
-
-            if dynamic_count > 0:
-                dynamic_state = state[static_count:]
-                dynamic_tem = temb_branch[static_count:]
-                segments_state.append(dynamic_state)
-                segments_tem.append(dynamic_tem)
-                if dynamic_current_enc is not None:
-                    segments_enc.append(dynamic_current_enc)
-
-            block_state = torch.cat(segments_state, dim=0)
-            block_tem = torch.cat(segments_tem, dim=0)
-            block_skip = None
-            block_enc = torch.cat(segments_enc, dim=0) if segments_enc else None
-
-            local_temporal_kwargs = {"num_frames": max(1, history_len + dynamic_count)}
-
-            block_kwargs = _build_block_kwargs(block, block_attention, local_temporal_kwargs)
-            print("\nTemporal block forward pass:", block_state.shape, 
-                "\ntemb.shape", block_tem.shape,
-                "\nskip.shape" if block_skip is not None else "skip=None",
-                "\nblock_enc.shape" if block_enc is not None else "block_enc=None",
-                "\nblock_kwargs", block_kwargs,
-            )
-
-            updated = block(
-                block_state,
-                encoder_hidden_states=block_enc,
-                temb=block_tem,
-                skip=block_skip,
-                attention_kwargs=block_kwargs,
-            )
-
-            offset = 0
-            if history_len > 0:
-                updated_history = updated[offset : offset + history_len]
-                branch_history_hidden[branch_idx] = updated_history.detach()
-                offset += history_len
-            else:
-                branch_history_hidden[branch_idx] = None
-
-            if dynamic_count > 0:
-                updated_dynamic = updated[offset : offset + dynamic_count]
-                new_state[static_count:] = updated_dynamic
-
-            new_state[:static_count] = state[:static_count]
-            return new_state
-
-        for layer, block in enumerate(self.blocks):
-            is_spatial = layer in spatial_layers
-            is_temporal = layer in temporal_layers
-
-            block_attention = attention_kwargs if (layer in active_global_ids) else None
-
-            print(f"\n=== Layer {layer} === is_spatial: {is_spatial}, is_temporal: {is_temporal}, block_attention: {'yes' if block_attention is not None else 'no'}")
-
-            for branch_idx in range(cfg_factor):
-                branch_state = branch_states[branch_idx]
-                branch_temporal = branch_tem[branch_idx]
-                skip_tensor = (
-                    None
-                    if layer <= self.config.num_layers // 2
-                    else branch_skips[branch_idx].pop()
-                )
-
-                if is_spatial:
-                    updated_state = _apply_spatial_block(
-                        branch_idx,
-                        block,
-                        block_attention,
-                        branch_state,
-                        branch_temporal,
-                        skip_tensor,
-                    )
-                elif is_temporal:
-                    updated_state = _apply_temporal_block(
-                        branch_idx,
-                        block,
-                        block_attention,
-                        branch_state,
-                        branch_temporal,
-                        skip_tensor,
-                    )
-                else:
-                    updated_state = block(
-                        branch_state,
-                        encoder_hidden_states=branch_enc[branch_idx],
-                        temb=branch_temporal,
-                        skip=skip_tensor,
-                        attention_kwargs=block_attention,
-                    )
-
-                branch_states[branch_idx] = updated_state
-                if layer < self.config.num_layers // 2:
-                    branch_skips[branch_idx].append(updated_state.clone())
-
-        hidden_states = torch.cat(branch_states, dim=0)
-        hidden_states = self.norm_out(hidden_states)
-        hidden_states = hidden_states[:, -latent_token_count:]
-        hidden_states = self.proj_out(hidden_states)
-
-        if USE_PEFT_BACKEND:
-            unscale_lora_layers(self, lora_scale)
 
         if not return_dict:
             return (hidden_states,)

@@ -1,11 +1,22 @@
-# Inferring Compositional 4D Scenes without Ever Seeing One
+# Joint Spatiotemporal Training for Compositional 4D Reconstruction
 
 ### CVPR2026
 
 [Paper](https://arxiv.org/abs/2512.05272) | [Project Website](https://com4d.insait.ai) | [BibTeX](#bibtex)
 
-## Authors
-[Ahmet Berke Gökmen](https://berkegokmen1.github.io/), [Ajad Chattkuli](https://ajadchhatkuli.github.io/), [Luc Van Gool](https://insait.ai/prof-luc-van-gool/), [Danda Pani Paudel](https://insait.ai/dr-danda-paudel/)
+## Author
+[Maximillian Seiz de Filippi](https://berkegokmen1.github.io/)
+
+## Thesis extension
+
+This repository also contains the thesis extension to COM4D: joint spatial and
+temporal training on simulated multi-object interactions and HUMOTO, including
+Full-Grid Spatiotemporal Training (FGST), Inference-Aligned Blockwise Training
+(IABT), Diffusion Forcing, and the evaluated REPA-inspired objective. Start
+with the [thesis reproduction guide](docs/thesis_reproduction.md) for the
+research code map, preprocessing inputs, training entrypoints, and the complete
+evaluation runner. The original COM4D setup and inference instructions below
+remain the reference for the upstream model workflow.
 
 
 
@@ -134,13 +145,15 @@ bash sh/infer.sh <name_in_infer_json>
 # e.g.
 bash sh/infer.sh teaser2048
 ```
-It should take around 20G of VRAM.
+The teaser frames and masks are not included in the code release. Supply them
+under `assets/teaser/` before running the example. It should take around 20G
+of VRAM.
 
 ## Note
-All experiments were conducted on NVIDIA H200 GPU(s).
+All experiments were conducted on NVIDIA A100 GPU(s).
 
 ## Acknowledgements
-Most of the training code was borrowed from [PartCrafter](https://github.com/wgsxm/PartCrafter). We thank the authors for their great work and for sharing the codes.
+Most of the training code was borrowed from [COM4D](https://github.com/insait-institute/COM4D). We thank the authors for their great work and for sharing the codes.
 Also we would like to thank the authors of [TripoSG](https://github.com/VAST-AI-Research/TripoSG) and [MIDI3D](https://github.com/VAST-AI-Research/MIDI-3D) for their incredible work. 
 Special thanks to the authors of [Grounded-SAM-2](https://github.com/IDEA-Research/Grounded-SAM-2) and [REMBG](https://github.com/danielgatis/rembg).
 

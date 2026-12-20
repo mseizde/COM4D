@@ -39,6 +39,20 @@ sam2/
 dataset_json/
 .understand-anything/
 
+# Local outputs, datasets, and generated visualizations.
+outputs/
+# Keep local regression tests on disk without adding them to this working repo.
+/tests/
+# Teaser inputs are local data; provide frames and masks locally for the README demo.
+assets/teaser/frames/
+assets/teaser/masks/
+# assets also contains local videos, predictions, and evaluation results.
+assets/*/
+
+# Editor backups and local debug logs are not release sources.
+*.orig
+tea_debug.log
+
 
 # conda / micromamba envs
 env/

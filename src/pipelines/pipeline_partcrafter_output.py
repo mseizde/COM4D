@@ -7,7 +7,6 @@ import trimesh
 from diffusers.utils import BaseOutput
 from PIL import Image
 
-
 @dataclass
 class PartCrafterPipelineOutput(BaseOutput):
     r"""
@@ -29,6 +28,8 @@ class PartCrafter3D4DOutput(BaseOutput):
     animation_path: Optional[str] = None
     scene_latents: Optional[torch.Tensor] = None
     dynamic_latents: Optional[torch.Tensor] = None
+    canonical_dynamic_meshes: Optional[List[trimesh.Trimesh]] = None
+    canonical_frame_indices: Optional[List[int]] = None
     scene_renders: Optional[List[Image.Image]] = None
     time: Optional[float] = None
     

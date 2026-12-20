@@ -3,9 +3,13 @@ from src.utils.typing_utils import *
 import json
 import os
 import random
+import re
+
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
 import accelerate
 import torch
+import torch.nn.functional as tF
 from torchvision import transforms
 import numpy as np
 from PIL import Image
@@ -13,21 +17,16 @@ from tqdm import tqdm
 
 from src.utils.data_utils import load_surface, load_surfaces
 from src.datasets.local_cache import prefetch_data_configs, resolve_path
+from src.datasets.packing import pack_configs
 
-ROOM_GEOMETRY_KEYS = (
-    "house_id",
-    "room_id",
-    "room_scene_dir",
-    "floor_path",
-    "wall_path",
-    "ceiling_path",
-    "depth_path",
-    "normal_path",
-    "semantic_path",
-    "render_meta_path",
-    "geometry_metadata_path",
-    "num_object_glbs",
-)
+
+IMAGE_INDEX_RE = re.compile(r"(?:re)?render_(\d+)\.[^.]+$")
+_MESH_NORMALIZATION_CACHE: dict[str, Optional[tuple[torch.Tensor, torch.Tensor]]] = {}
+
+
+def _image_index(path: str) -> Optional[int]:
+    match = IMAGE_INDEX_RE.search(os.path.basename(path))
+    return int(match.group(1)) if match else None
 
 
 def _load_rgb_image(
@@ -55,12 +54,42 @@ def _load_rgb_image(
     return torch.from_numpy(image).to(torch.uint8)
 
 
-def _extract_room_geometry(data_config: dict) -> dict:
-    geometry = {}
-    for key in ROOM_GEOMETRY_KEYS:
-        if key in data_config:
-            geometry[key] = data_config[key]
-    return geometry
+
+
+
+
+
+
+
+
+
+
+
+
+def _as_matrix(value, shape: tuple[int, int]) -> Optional[torch.Tensor]:
+    if value is None:
+        return None
+    arr = np.asarray(value, dtype=np.float32)
+    if arr.shape == shape:
+        return torch.from_numpy(arr)
+    flat = arr.reshape(-1)
+    if flat.size == shape[0] * shape[1]:
+        return torch.from_numpy(flat.reshape(shape))
+    return None
+
+
+def _first_matrix(values, shape: tuple[int, int]) -> Optional[torch.Tensor]:
+    for value in values:
+        matrix = _as_matrix(value, shape)
+        if matrix is not None:
+            return matrix
+    return None
+
+
+
+
+
+
 
 
 class ObjaversePartDataset(torch.utils.data.Dataset):
@@ -118,7 +147,12 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
         self.data_configs = data_configs
         image_load_size = int(configs["train"].get("image_load_size", 512))
         self.image_size = (image_load_size, image_load_size)
-        self.surface_num_points = int(configs["train"].get("surface_num_points", 204800))
+        self.surface_num_points = int(
+            configs.get("dataset", {}).get(
+                "surface_num_points",
+                configs["train"].get("surface_num_points", 204800),
+            )
+        )
 
     def __len__(self) -> int:
         return len(self.data_configs)
@@ -147,10 +181,9 @@ class ObjaversePartDataset(torch.utils.data.Dataset):
             rotating_ratio=self.rotating_ratio,
         )  # [H, W, 3]
         images = torch.stack([image] * part_surfaces.shape[0], dim=0) # [N, H, W, 3]
-        return {
+        out = {
             "images": images,
             "part_surfaces": part_surfaces,
-            "room_geometry": _extract_room_geometry(data_config),
         }
     
     def __getitem__(self, idx: int):
@@ -197,40 +230,8 @@ class BatchedObjaversePartDataset(ObjaversePartDataset):
         self.data_configs = self._get_batched_configs(dropped_data_configs, batch_size)
     
     def _get_batched_configs(self, data_configs, batch_size):
-        batched_data_configs = []
-        num_data_configs = len(data_configs)
-        progress_bar = tqdm(
-            range(len(data_configs)),
-            desc="Batching Dataset",
-            ncols=125,
-            disable=not self.is_main_process,
-        )
-        while len(data_configs) > 0:
-            temp_batch = []
-            temp_num_parts = 0
-            unchosen_configs = []
-            while temp_num_parts < batch_size and len(data_configs) > 0:
-                config = data_configs.pop() # pop the last config
-                num_parts = config['num_parts']
-                if temp_num_parts + num_parts <= batch_size:
-                    temp_batch.append(config)
-                    temp_num_parts += num_parts
-                    progress_bar.update(1)
-                else:
-                    unchosen_configs.append(config) # add back to the end
-            data_configs = data_configs + unchosen_configs # concat the unchosen configs
-            if temp_num_parts == batch_size:
-                # Successfully get a batch
-                if len(temp_batch) < batch_size:
-                    # pad the batch
-                    temp_batch += [{}] * (batch_size - len(temp_batch))
-                batched_data_configs += temp_batch
-                # Else, the code enters here because len(data_configs) == 0
-                # which means in the left data_configs, there are no enough 
-                # "suitable" configs to form a batch. 
-                # Thus, drop the uncompleted batch.
-        progress_bar.close()
-        return batched_data_configs
+        packed, self.packing_stats = pack_configs(data_configs, batch_size)
+        return packed
         
     def __getitem__(self, idx: int):
         data_config = self.data_configs[idx]
@@ -243,21 +244,18 @@ class BatchedObjaversePartDataset(ObjaversePartDataset):
         return data
     
     def collate_fn(self, batch):
-        batch = [data for data in batch if len(data) > 0]
-        images = torch.cat([data['images'] for data in batch], dim=0) # [N, H, W, 3]
-        surfaces = torch.cat([data['part_surfaces'] for data in batch], dim=0) # [N, P, 6]
-        num_parts = torch.LongTensor([data['part_surfaces'].shape[0] for data in batch])
-        assert images.shape[0] == surfaces.shape[0] == num_parts.sum() == self.batch_size, \
-            f"Batch size mismatch: {images.shape[0]} != {surfaces.shape[0]} != {num_parts.sum()} != {self.batch_size}"
+        samples = [data for data in batch if len(data) > 0]
+        images = torch.cat([data['images'] for data in samples], dim=0) # [N, H, W, 3]
+        surfaces = torch.cat([data['part_surfaces'] for data in samples], dim=0) # [N, P, 6]
+        num_parts = torch.LongTensor([data['part_surfaces'].shape[0] for data in samples])
+        assert images.shape[0] == surfaces.shape[0] == num_parts.sum() and 0 < images.shape[0] <= self.batch_size, \
+            f"Batch size mismatch: {images.shape[0]} != {surfaces.shape[0]} != {num_parts.sum()} (budget {self.batch_size})"
         
         batch = {
             "images": images,
             "part_surfaces": surfaces,
             "num_parts": num_parts,
-            "room_geometry": [data.get("room_geometry", {}) for data in batch],
         }
-        return batch
-
 
 class ObjaversePartDatasetOriginal(torch.utils.data.Dataset):
     def __init__(
@@ -314,7 +312,12 @@ class ObjaversePartDatasetOriginal(torch.utils.data.Dataset):
         self.data_configs = data_configs
         image_load_size = int(configs["train"].get("image_load_size", 512))
         self.image_size = (image_load_size, image_load_size)
-        self.surface_num_points = int(configs["train"].get("surface_num_points", 204800))
+        self.surface_num_points = int(
+            configs.get("dataset", {}).get(
+                "surface_num_points",
+                configs["train"].get("surface_num_points", 204800),
+            )
+        )
 
     def __len__(self) -> int:
         return len(self.data_configs)
@@ -432,40 +435,8 @@ class BatchedObjaversePartDatasetOriginal(ObjaversePartDatasetOriginal):
         self.data_configs = self._get_batched_configs(dropped_data_configs, batch_size)
     
     def _get_batched_configs(self, data_configs, batch_size):
-        batched_data_configs = []
-        num_data_configs = len(data_configs)
-        progress_bar = tqdm(
-            range(len(data_configs)),
-            desc="Batching Dataset",
-            ncols=125,
-            disable=not self.is_main_process,
-        )
-        while len(data_configs) > 0:
-            temp_batch = []
-            temp_num_parts = 0
-            unchosen_configs = []
-            while temp_num_parts < batch_size and len(data_configs) > 0:
-                config = data_configs.pop() # pop the last config
-                num_parts = config['num_parts']
-                if temp_num_parts + num_parts <= batch_size:
-                    temp_batch.append(config)
-                    temp_num_parts += num_parts
-                    progress_bar.update(1)
-                else:
-                    unchosen_configs.append(config) # add back to the end
-            data_configs = data_configs + unchosen_configs # concat the unchosen configs
-            if temp_num_parts == batch_size:
-                # Successfully get a batch
-                if len(temp_batch) < batch_size:
-                    # pad the batch
-                    temp_batch += [{}] * (batch_size - len(temp_batch))
-                batched_data_configs += temp_batch
-                # Else, the code enters here because len(data_configs) == 0
-                # which means in the left data_configs, there are no enough 
-                # "suitable" configs to form a batch. 
-                # Thus, drop the uncompleted batch.
-        progress_bar.close()
-        return batched_data_configs
+        packed, self.packing_stats = pack_configs(data_configs, batch_size)
+        return packed
         
     def __getitem__(self, idx: int):
         data_config = self.data_configs[idx]
@@ -481,7 +452,7 @@ class BatchedObjaversePartDatasetOriginal(ObjaversePartDatasetOriginal):
         images = torch.cat([data['images'] for data in batch], dim=0) # [N, H, W, 3]
         surfaces = torch.cat([data['part_surfaces'] for data in batch], dim=0) # [N, P, 6]
         num_parts = torch.LongTensor([data['part_surfaces'].shape[0] for data in batch])
-        assert images.shape[0] == surfaces.shape[0] == num_parts.sum() == self.batch_size
+        assert images.shape[0] == surfaces.shape[0] == num_parts.sum() and 0 < images.shape[0] <= self.batch_size
         batch = {
             "images": images,
             "part_surfaces": surfaces,
