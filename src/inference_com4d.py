@@ -267,7 +267,13 @@ def _gt_camera_render_overrides(args: argparse.Namespace) -> dict:
 def _render_gt_diagnostic_gifs(export_dir: Path, args: argparse.Namespace) -> None:
     if not args.gt_diagnostic_gifs or args.camera_metadata is None or args.alignment_metadata is None:
         return
-    renderer_script = Path(__file__).resolve().parents[1] / "scripts" / "eval" / "render_prediction_gifs.py"
+    renderer_script = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "eval"
+        / "visualization"
+        / "render_prediction_gifs.py"
+    )
     command = [
         sys.executable,
         str(renderer_script),

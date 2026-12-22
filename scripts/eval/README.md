@@ -10,16 +10,20 @@ predictions, and alignments; general dataset preparation remains under
 The files are grouped by workflow:
 
 - **Shared metrics and orchestration (this directory):**
-  `evaluate_reconstruction.py`, `evaluate_reconstruction_batch.py`,
-  `evaluate_3dfront_checkpoints.py`, and `run_benchmark.py`.
+  `evaluate_reconstruction.py` handles mesh metrics shared by dynamic and
+  static evaluations; `evaluate_3dfront_checkpoints.py` implements the
+  3D-FRONT protocol; `run_benchmark.py` is the general single-entry benchmark
+  runner.
 - **`physics/`:** physics sample manifests, GT and prediction preparation,
   physics metrics, sequence statistics, and failure diagnostics.
-- **`human_interaction/`:** BEHAVE and HUMOTO preparation, alignment, and
-  paired domain-gap evaluation.
+- **`human_interaction/`:** BEHAVE and HUMOTO evaluation-input preparation
+  and BEHAVE alignment helpers.
 - **`visualization/`:** common reconstruction and qualitative renderers used
   by physics, BEHAVE, and HUMOTO workflows.
 
-The physics pipeline shares some visualization helpers across datasets. The
-scripts call one another using explicit paths; start the full thesis workflow
-through `sh/evaluate_thesis.sh` or consult the command examples in each
-script’s help text for a narrower run.
+Evaluation preparation remains here when it constructs inputs specific to a
+held-out evaluation, such as alignment transforms or prediction/GT metric
+views. `datasets/preprocess/` remains responsible for building the training
+datasets. The physics statistical runner calls shared renderers from
+`visualization/`; start the full thesis workflow through
+`sh/evaluate_thesis.sh` or use an individual script's help for a targeted run.
