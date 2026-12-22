@@ -1,50 +1,28 @@
 # Synthetic Physics Dataset
 
-Use `generate_physics_dataset.py` as the main entrypoint. It runs PyBullet metadata generation, Blender RGB rendering, and COM4D preprocessing for the supported physics scenarios.
+Generate the thesis interaction data with one command from the repository root:
 
-Supported scenario labels include `two_ball_collision`, `ball_drop`, `rolling_occluder`, `wall_impact`, `cuboid_drop`, `cuboid_tip`, `cube_slide`, `table_edge_fall`, `stacked_cuboids`, `rigid_push`, and `cylinder_ramp`. The `two_ball_collision` name is kept as a scenario label because it describes that specific case.
-
-## Generate Dataset
-
-```bash
-cd /data/mseizde/com4d/COM4D
-
-micromamba run -n com4d python datasets/synthetic/physics/generate_physics_dataset.py \
-  --num-samples 100 \
-  --num-frames 48 \
-  --workers 4 \
-  --preprocess-workers 4 \
-  --device GPU \
-  --gpu-ids 0,1,2,3 \
-  --num-points 8192 \
-  --json-output /data/mseizde/com4d/COM4D/dataset_json/physics.json \
-  --processed-root /data/mseizde/com4d/datasets/processed/physics/processed \
-  --overwrite
+```sh
+bash sh/preprocess_synthetic_physics.sh
 ```
 
-`generate_physics_dataset.py` passes `--include-parts` to `preprocess_physics_outputs.py` automatically. The preprocessing step writes `points.npy` with composed `object` samples and explicit per-object `parts`, which is what the spatio-temporal physics batches expect.
+The launcher builds four procedural collections and one Kubric/GSO collection.
+It invokes the collection generators, preprocessing, and border-frame filtering;
+see the launcher for defaults and environment overrides. It reuses completed
+outputs by default.
 
-## Main Files
+The dataset code is split along actual runtime boundaries:
 
-- `generate_physics_dataset.py`: end-to-end dataset generator.
-- `run_physics_pipeline.py`: generate one raw sample folder.
-- `generate_physics_metadata.py`: PyBullet trajectory and collision metadata.
-- `simulate_physics_scenario.py`: scenario definitions and simulation.
-- `render_physics_outputs.py`: Blender rendering for a raw sample.
-- `preprocess_physics_outputs.py`: convert raw samples into COM4D training JSON and `points.npy`; supports spheres, boxes, cylinders, mesh render assets with proxy geometry, and arbitrary non-dynamic support parts when `--include-static-parts` is used.
-- `build_asset_physics_spec.py`: create mesh-render/proxy-collision object specs from HUMOTO/Objaverse/3D-FRONT GLBs, including HUMOTO weight-to-mass metadata when available.
-- `physics_scene.blend`: Blender scene template.
+- `generate_physics_dataset.py` generates and preprocesses procedural samples.
+- `generate_kubric_gso_physics_dataset.py` builds the Kubric/GSO collection.
+- `run_physics_pipeline.py` runs one sample through metadata generation and
+  Blender rendering; evaluation uses this single-sample entry point.
+- `generate_physics_metadata.py`, `simulate_physics_scenario.py`, and
+  `render_physics_outputs.py` implement simulation and rendering stages.
+- `preprocess_physics_outputs.py` writes point clouds and manifest records.
+- `clean_border_frames.py` removes invalid border-touching frames.
 
-## Output Used By Training
-
-The default training config reads:
-
-```text
-/data/mseizde/com4d/COM4D/dataset_json/physics.json
-```
-
-The thesis dataset uses simulated rigid-body interactions and Kubric/GSO assets.
-The generators and preprocessing stages above provide the data pipeline; the
-training mixture and retained frame counts are documented in
-`docs/thesis_reproduction.md` and the thesis appendix. HUMOTO is prepared
-separately using the scripts listed in `datasets/README_preprocess.md`.
+The launcher does not convert the simulator's +Z-up data into the +Y-up
+manifests expected by the thesis training launcher. See
+[`datasets/README_preprocess.md`](../../README_preprocess.md#synthetic-physics)
+for this reproduction limitation.
