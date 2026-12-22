@@ -13,7 +13,7 @@ HUMOTO.
 | Workflow | Main entrypoints | Supporting files |
 | --- | --- | --- |
 | Original COM4D training | `src/train_com4d.py`, `sh/train.sh` | `configs/sdemb/`, `src/datasets/`, `src/models/`, `src/pipelines/` |
-| Thesis interaction training | `sh/train_thesis_variant.sh`, `configs/test/mf8_mp8_nt512.yaml` | `src/train_com4d.py`, `src/utils/inference_matrix_training.py`, `src/utils/gradient_interference.py`, `src/utils/training_routes.py` |
+| Thesis interaction training | `sh/train_thesis_variant.sh`, `configs/test/mf8_mp8_nt512.yaml` | `src/train_com4d.py`, `src/utils/inference_matrix_training.py`, `src/utils/training_routes.py` |
 | Synthetic physics data | `sh/preprocess_synthetic_physics.sh` | all four procedural collections plus Kubric/GSO generation, preprocessing, and border filtering under `datasets/synthetic/physics/` |
 | HUMOTO / animation preparation | `datasets/preprocess/humoto/humoto_json.py`, `datasets/preprocess/humoto/render_humoto_visible_masks.py`, `datasets/preprocess/deformingthings/split_deformingthings_manifest.py` | `datasets/README_preprocess.md`, `datasets/synthetic/physics/README.md` |
 | Video inference | `src/inference_com4d.py`, `sh/infer.sh`, `sh/process_video.sh` | `infer.json`, `scripts/inference/` |
@@ -78,6 +78,9 @@ used instead of `--checkpoint`; `PRETRAINED_MODEL_CKPT` selects a checkpoint
 within that source. Redirect the original static 3D and single-object 4D
 datasets with `DEFORMINGTHINGS_MANIFEST`, `THREE_D_FRONT_MANIFEST`, and
 `OBJAVERSE_MANIFEST`.
+
+For details on geometry-bank packing, partial batches, accumulation, and DF
+target accounting, see the optional [training implementation note](packing_and_df.md).
 
 For the reported experiments, FGST stage 1 was trained for 10,000 steps. The
 ST+DF, ST+DF+RA, and IABT runs each started from that stage-1 checkpoint and

@@ -57,7 +57,6 @@ from src.pipelines.pipeline_partcrafter import PartCrafterPipeline, FourDCrafter
 from src.utils.inference_matrix_training import prepare_matrix_training
 from src.utils.training_routes import resolve_df_modes
 from src.utils.training_tracking import TrainingTracker
-from src.utils.gradient_interference import probe_loss_gradients
 from src.utils.inference_utils import resolve_mix_cutoff_steps
 
 # Datasets: 3D parts and 4D frames (frames-as-parts)
@@ -231,7 +230,6 @@ def _compute_representation_alignment_loss(
     max_sigma: Optional[float],
     fallback_consecutive: bool,
     skip_first_spatial_parts: int = 0,
-    return_loss_components: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     if projected_features:
         ref = next(iter(projected_features.values()))
@@ -245,8 +243,6 @@ def _compute_representation_alignment_loss(
         "pairs": torch.tensor(0, device=target_latents.device, dtype=torch.long),
         "blocks": torch.tensor(len(projected_features), device=target_latents.device, dtype=torch.long),
     }
-    if return_loss_components:
-        terms.update(weighted_direct=zero, weighted_relational=zero)
     if not projected_features or (direct_weight <= 0.0 and relational_weight <= 0.0):
         return zero, terms
 
@@ -293,11 +289,6 @@ def _compute_representation_alignment_loss(
     direct_loss = torch.stack(direct_losses).mean() if direct_losses else zero
     relational_loss = torch.stack(relational_losses).mean() if relational_losses else zero
     total = float(direct_weight) * direct_loss + float(relational_weight) * relational_loss
-    if return_loss_components:
-        terms.update(
-            weighted_direct=float(direct_weight) * direct_loss,
-            weighted_relational=float(relational_weight) * relational_loss,
-        )
     terms["direct"] = direct_loss.detach()
     terms["relational"] = relational_loss.detach()
     return total, terms
@@ -1912,56 +1903,6 @@ def main():
             matrix_training_cfg.get("dynamic_mix_cutoff", 10), matrix_steps, legacy_inclusive=True,
         )
         logger.info(f"Inference-matrix training enabled: {matrix_training_cfg}; static scene/initial anchors are teacher-forced")
-    gradient_interference_cfg = configs["train"].get("gradient_interference", {}) or {}
-    gradient_interference_enabled = bool(gradient_interference_cfg.get("enabled", False))
-    gradient_interference_every_n_steps = int(
-        gradient_interference_cfg.get("every_n_steps", 10)
-    )
-    # Alignment gradients stop at the feature taps: avoid downstream/output
-    # tensors in the default representation probe. Canonical-only defaults stay.
-    default_probe_names = (
-        [f"blocks.{block_id}.norm1.weight" for block_id in sorted({0, *representation_alignment_block_ids})]
-        if representation_alignment_active else [
-            "blocks.0.norm1.weight", "blocks.10.norm1.weight",
-            "blocks.20.norm1.weight", "proj_out.weight",
-        ]
-    )
-    gradient_interference_parameter_names = tuple(
-        str(name) for name in gradient_interference_cfg.get("parameter_names", default_probe_names)
-    )
-    if gradient_interference_every_n_steps < 1:
-        raise ValueError("train.gradient_interference.every_n_steps must be >= 1")
-    gradient_interference_next_update = gradient_interference_every_n_steps
-    gradient_interference_probe_params = []
-    if gradient_interference_enabled:
-        named_trainable = {
-            name: parameter
-            for name, parameter in _unwrap_transformer_for_attn().named_parameters()
-            if parameter.requires_grad
-        }
-        if not gradient_interference_parameter_names:
-            raise ValueError("Gradient-interference parameter_names must not be empty")
-        missing_probe_names = [
-            name for name in gradient_interference_parameter_names
-            if name not in named_trainable
-        ]
-        if missing_probe_names:
-            raise ValueError(
-                "Unknown or frozen gradient-interference probe parameters: "
-                + ", ".join(missing_probe_names)
-            )
-        gradient_interference_probe_params = [
-            named_trainable[name] for name in gradient_interference_parameter_names
-        ]
-        logger.info(
-            "Gradient-interference probe enabled at most every %d update(s), on the next eligible "
-            "final microbatch; rank-local, unscaled loss gradients over %d parameters / %d scalars: %s\n",
-            gradient_interference_every_n_steps,
-            len(gradient_interference_probe_params),
-            sum(parameter.numel() for parameter in gradient_interference_probe_params),
-            list(gradient_interference_parameter_names),
-        )
-
     # choose the cleanest timestep (min sigma) for "history" tokens
     _sigmas_all = noise_scheduler.sigmas.to(device=accelerator.device)
     _timesteps_all = noise_scheduler.timesteps.to(device=accelerator.device)
@@ -2551,7 +2492,6 @@ def main():
                     max_sigma=representation_alignment_max_sigma,
                     fallback_consecutive=representation_alignment_fallback_consecutive,
                     skip_first_spatial_parts=representation_alignment_skip_first_spatial_parts,
-                    return_loss_components=gradient_interference_enabled,
                 )
                 representation_alignment_direct_loss = representation_alignment_terms["direct"]
                 representation_alignment_relational_loss = representation_alignment_terms["relational"]
@@ -2592,40 +2532,6 @@ def main():
                 base_loss = (diff_loss * target_mask).sum() / denom
             else:
                 base_loss = diff_loss.mean()
-
-            gradient_interference_logs = {}
-            gradient_interference_step_active = (
-                gradient_interference_enabled
-                and representation_alignment_step_active
-                and accelerator.sync_gradients
-                and global_update_step + 1 >= gradient_interference_next_update
-            )
-            if gradient_interference_step_active:
-                weighted_probe_losses = {}
-                if representation_alignment_step_active:
-                    if representation_alignment_direct_weight > 0.0:
-                        weighted_probe_losses["direct"] = representation_alignment_terms["weighted_direct"]
-                    if representation_alignment_relational_weight > 0.0:
-                        weighted_probe_losses["relational"] = representation_alignment_terms["weighted_relational"]
-                probe_metrics = probe_loss_gradients(
-                    base_loss, weighted_probe_losses, gradient_interference_probe_params,
-                    loss_scale=accelerator.scaler.get_scale() if accelerator.scaler is not None else 1.0,
-                )
-                gradient_interference_logs = {
-                    f"gradient_interference/{key}": value for key, value in probe_metrics.items()
-                }
-                source = physics_source_name if mode == "physics" else mode
-                gradient_interference_logs.update({
-                    f"gradient_interference/by_source/{source}/{key}": value
-                    for key, value in probe_metrics.items()
-                })
-                gradient_interference_logs.update({
-                    "gradient_interference/sampled_microbatch": 1,
-                    "gradient_interference/rank": accelerator.process_index,
-                    "gradient_interference/source": source,
-                    "gradient_interference/probe_scalars": sum(p.numel() for p in gradient_interference_probe_params),
-                })
-                gradient_interference_next_update = global_update_step + 1 + gradient_interference_every_n_steps
 
             loss = base_loss
             if representation_alignment_step_active:
@@ -2781,7 +2687,6 @@ def main():
                 "batch/targets_per_update_per_gpu": batch_totals[1].item(),
                 "batch/microbatches_per_update": batch_totals[2].item(),
             }
-            logs.update(gradient_interference_logs)
             if representation_alignment_step_active:
                 rep_pair_count = accelerator.gather(representation_alignment_pair_count.detach()).sum()
                 rep_block_count = accelerator.gather(representation_alignment_block_count.detach()).sum()
@@ -2814,13 +2719,6 @@ def main():
                     f"rel: {logs['loss_representation_alignment_relational']:.4f}, "
                     f"pairs: {logs['representation_alignment_pairs']})"
                 )
-            if "gradient_interference/representation/cosine" in logs:
-                msg += (
-                    f", repr_grad_probe[{logs['gradient_interference/source']}]: ("
-                    f"ratio={logs['gradient_interference/representation/norm_ratio']:.4g}, "
-                    f"cos={logs['gradient_interference/representation/cosine']:.4f}, "
-                    f"valid={logs['gradient_interference/representation/cosine_valid']})"
-                )
             if use_ema_for_transformer and 'ema' in logs:
                 msg += f", ema: {logs['ema']:.4f}"
             logger.info(msg)
@@ -2829,7 +2727,6 @@ def main():
             if (
                 global_update_step % configs["train"]["log_freq"] == 0 
                 or global_update_step == 1
-                or bool(gradient_interference_logs)
                 or global_update_step % updated_steps_per_epoch == 0 # last step of an epoch
                 or (
                     gpu_memory_logging
@@ -2846,7 +2743,7 @@ def main():
                         to_log[f"training_{logged_mode}/loss"] = mode_values["loss"]
                         to_log[f"training_{logged_mode}/loss_base"] = mode_values["loss_base"]
                     for key, value in logs.items():
-                        if key.startswith(("gradient_interference/", "batch/")):
+                        if key.startswith("batch/"):
                             to_log[f"training/{key}"] = value
                     if (
                         gpu_memory_logging

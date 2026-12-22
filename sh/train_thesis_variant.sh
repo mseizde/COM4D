@@ -84,7 +84,6 @@ common_args=(
   train.save_freq=2000
   train.eval_freq=1000
   train.early_eval=0
-  train.gradient_interference.enabled=false
   dataset_physics.training_ratio=1.0
   dataset_physics.max_num_parts=24
   dataset_physics.temporal_stride_choices='[1]'
@@ -125,8 +124,6 @@ case "$variant" in
       train.representation_alignment.relational_weight=0.01
       train.representation_alignment.sigma_power=1.0
       train.representation_alignment.max_sigma=null
-      train.gradient_interference.enabled=true
-      train.gradient_interference.every_n_steps=50
     )
     ;;
   ia)

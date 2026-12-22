@@ -63,23 +63,3 @@ DF is shared by 3D, 4D, single-object, and every physics source in the ordinary
 keeps its only bank as a target. The experimental `iabt` mode instead
 implements its own context strategy and must explicitly use
 `train.df_enabled=false` if the base configuration's default is changed.
-
-## Learning rate
-
-Square-root LR scaling is an experiment, not a requirement for domain fine-tuning.
-Assuming a reference global batch of 200 banks/update, the capacity calculation is
-`1e-5 * sqrt(96 / 200) = 6.9282e-6`. With partial batches, use the estimated or
-measured average global banks/update for this rough calculation rather than the
-capacity. Choose one LR for the run (with its warmup); do not jitter it every
-microbatch. The current equal-microbatch weighting, correlated frames, differing
-source distributions, and variable DF target counts prevent this number from
-being an exact optimizer-noise equivalence.
-
-Keep units consistent: do not divide measured DF target counts by a reference of
-200 total banks. The public launcher implies 200 on one GPU, but the paper's
-reported batch of 50 does not independently establish the historical checkpoint's
-accumulation settings. `--scale_lr` is the older **linear** capacity/256 rule; it
-does not implement this square-root calculation. Set `optimizer.lr` explicitly.
-
-Restart or resume with the updated code for new packing and DF settings to apply.
-Existing training processes keep their already constructed datasets and settings.
