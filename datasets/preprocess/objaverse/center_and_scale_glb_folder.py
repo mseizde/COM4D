@@ -2,7 +2,7 @@
 """Center + scale standalone GLBs under a folder and write to <name>/mesh.glb.
 
 Example:
-python datasets/preprocess/center_and_scale_glb_folder.py \
+python datasets/preprocess/objaverse/center_and_scale_glb_folder.py \
     --input /path/to/glb_root \
     --output /path/to/normalized_glbs \
     --workers 4

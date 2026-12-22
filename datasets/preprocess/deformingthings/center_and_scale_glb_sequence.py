@@ -7,7 +7,7 @@ applies a shared translation + scale to every frame so the motion is centered
 and fits within a fixed max-extent box (size 2.0). The transformed GLB files are
 written to a mirrored directory structure under the specified output directory.
 
-python datasets/preprocess/center_and_scale_glb_sequence.py \
+python datasets/preprocess/deformingthings/center_and_scale_glb_sequence.py \
     anime_test \
     ./anime_test_centered_scaled \
     --frame-limit 32 --num-samples 400 --seed 42

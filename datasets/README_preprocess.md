@@ -4,6 +4,11 @@ COM4D training data should use a right-handed **+Y-up** stored coordinate
 system. A coordinate conversion does not semantically orient arbitrary imported
 assets: Objaverse and GSO objects still need review if canonical pose matters.
 
+Preprocessors are grouped by dataset under `preprocess/3dfront/`,
+`preprocess/deformingthings/`, `preprocess/humoto/`, and
+`preprocess/objaverse/`. Shared mesh sampling, fixed-camera rendering, and FBX
+conversion helpers remain directly under `preprocess/`.
+
 ## 3D-FRONT
 
 ### Rendering
@@ -20,7 +25,7 @@ python datasets/preprocess/mesh_to_point.py \
 
 ### JSON
 ```sh
-python datasets/preprocess/3dfront_json.py \
+python datasets/preprocess/3dfront/3dfront_json.py \
     --input <path-to-3d-front-scene-preprocessed-root> \
     --render-root <path-to-3d-front-render-root> \
     --glb-root <path-to-3d-front-scene-root> \
@@ -47,7 +52,7 @@ For processing all humanoids (do not forget to update the paths in .txt file):
 ```sh
 mkdir -p <humanoids-out-dir>
 
-bash datasets/preprocess/run_fbx_range.sh datasets/preprocess/fbx_jobs.txt \
+bash datasets/preprocess/run_fbx_range.sh datasets/preprocess/deformingthings/fbx_jobs.txt \
     <humanoids-out-dir> \
     <blender-executable-path> \
     0 199 \
@@ -58,7 +63,7 @@ bash datasets/preprocess/run_fbx_range.sh datasets/preprocess/fbx_jobs.txt \
 Extract per-frame meshes using:
 
 ```sh
-python datasets/preprocess/anime_to_glb.py \
+python datasets/preprocess/deformingthings/anime_to_glb.py \
   --input DeformingThings4D/animals \
   --output <animals-out-dir> \
   --max-frames 64 \
@@ -69,19 +74,19 @@ python datasets/preprocess/anime_to_glb.py \
 ### Re-Scale & Center & Orient
 GLBs from `.anime` files have wrong orientation. Thus we re-orient them using the following script. We do this only for the animals.
 ```sh
-python datasets/preprocess/reorient_glbs.py \
+python datasets/preprocess/deformingthings/reorient_glbs.py \
     --input <animals-out-dir> \
     --workers 8
 ```
 
 Lastly, we scale the meshes and apply a global translation so that the center of the animation is at the center of the scene. We do this for both animals and humans.
 ```sh
-python datasets/preprocess/center_and_scale_glb_sequence.py \
+python datasets/preprocess/deformingthings/center_and_scale_glb_sequence.py \
     <animals-out-dir> \
     <animals-scaled-out-dir> \
     --frame-limit 32 --num-samples 1000 --seed 42
 
-python datasets/preprocess/center_and_scale_glb_sequence.py \
+python datasets/preprocess/deformingthings/center_and_scale_glb_sequence.py \
     <humanoids-out-dir> \
     <humanoids-scaled-out-dir> \
     --frame-limit 32 --num-samples 1000 --seed 42
@@ -120,7 +125,7 @@ python datasets/preprocess/render_fixed_cam.py \
 
 ### JSON
 ```sh
-python datasets/preprocess/deformingthings_json.py \
+python datasets/preprocess/deformingthings/deformingthings_json.py \
         --pair <animals-scaled-preprocessed-out-dir>:<animals-scaled-render-out-dir> \
         --pair <humanoids-scaled-preprocessed-out-dir>:<humanoids-scaled-render-out-dir> \
         -o ./dataset_json/deformingthings.json --pretty
@@ -132,7 +137,7 @@ prevents category-specific source loaders from accidentally pulling validation
 sequences into training:
 
 ```sh
-python datasets/preprocess/split_deformingthings_manifest.py \
+python datasets/preprocess/deformingthings/split_deformingthings_manifest.py \
     --input dataset_json/deformingthings.json \
     --humanoids-output dataset_json/deformingthings_humanoids_train.json \
     --animals-output dataset_json/deformingthings_animals_train.json \
@@ -181,7 +186,7 @@ python datasets/preprocess/objaverse/restructure_objaverse_glbs.py \
 
 ### Scale
 ```sh
-python datasets/preprocess/center_and_scale_glb_folder.py \
+python datasets/preprocess/objaverse/center_and_scale_glb_folder.py \
     --input <objaverse-dir> \
     --output <objaverse-scaled-out-dir> \
     --workers 4
@@ -207,7 +212,7 @@ python datasets/preprocess/render_fixed_cam.py \
 
 ### JSON
 ```sh
-python datasets/preprocess/objaverse_json.py \
+python datasets/preprocess/objaverse/objaverse_json.py \
   --preprocessed-root <objaverse-scaled-preprocessed-out-dir> \
   --render-root <objaverse-scaled-render-out-dir> \
   --glb-root <objaverse-scaled-out-dir> \
@@ -221,7 +226,7 @@ same GLBs. Split the job-index range across machines if needed:
 
 ```sh
 bash datasets/preprocess/run_fbx_range.sh \
-  datasets/preprocess/humoto_fbx_jobs.txt \
+  <humoto-fbx-list> \
   <humoto-glb-root> <blender-executable> <first-job> <last-job> \
   --start-frame 1 --end-frame 64
 
@@ -242,7 +247,7 @@ python datasets/preprocess/mesh_to_point.py \
 the original action YAML metadata:
 
 ```sh
-python datasets/preprocess/humoto_json.py \
+python datasets/preprocess/humoto/humoto_json.py \
   --preprocessed-root <humoto-points-root> \
   --render-root <humoto-render-root> \
   --yaml-root <humoto-yaml-root> \
@@ -258,7 +263,7 @@ To export occlusion-aware, per-part visible masks from the same fixed camera
 used by `render_fixed_cam.py`, run:
 
 ```sh
-python datasets/preprocess/render_humoto_visible_masks.py \
+python datasets/preprocess/humoto/render_humoto_visible_masks.py \
   --input <humoto-glb-root> \
   --output <humoto-output-root>
 ```
@@ -274,7 +279,7 @@ units and can be adjusted with `--depth-tolerance`.
 To audit which parts move across a sequence and save a JSON classification:
 
 ```sh
-python datasets/preprocess/audit_humoto_part_motion.py \
+python datasets/preprocess/humoto/audit_humoto_part_motion.py \
   --input <humoto-glb-root> \
   --output <humoto-output-root>/part_motion_audit.json \
   --motion-threshold-m 0.01

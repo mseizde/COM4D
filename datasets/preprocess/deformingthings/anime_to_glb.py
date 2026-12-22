@@ -3,7 +3,7 @@
 Convert .anime files into per-frame GLB meshes.
 
 Example:
-python datasets/preprocess/anime_to_glb.py \
+python datasets/preprocess/deformingthings/anime_to_glb.py \
     --input /work/berke_gokmen/data-1/DeformingThings4D/animals \
     --output ./anime_test \
     --workers 1

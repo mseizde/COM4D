@@ -26,16 +26,15 @@ import trimesh
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[2]
 sys.path.insert(0, str(REPO_ROOT))
-sys.path.insert(0, str(SCRIPT_DIR))
 
-from render_fixed_cam import (  # noqa: E402
+from datasets.preprocess.render_fixed_cam import (  # noqa: E402
     IMAGE_SIZE,
     _compute_depth_planes,
     _prepare_group_camera,
     is_valid_glb,
 )
 from src.utils.render_utils import render_single_view  # noqa: E402
-from mesh_to_point import _is_humoto_actor_name  # noqa: E402
+from datasets.preprocess.mesh_to_point import _is_humoto_actor_name  # noqa: E402
 
 
 def _safe_name(name: str) -> str:

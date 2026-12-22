@@ -1,5 +1,5 @@
 """
-python datasets/preprocess/reorient_glbs.py \
+python datasets/preprocess/deformingthings/reorient_glbs.py \
     --input ./anime_test \
     --workers 8
 """

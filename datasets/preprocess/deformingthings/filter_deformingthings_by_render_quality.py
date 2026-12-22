@@ -6,7 +6,7 @@ This is intended for cleaning frame-based manifests like dataset_json/deformingt
 after preprocessing produced blank or nearly blank fixed-camera renderings for some sequences.
 
 Example:
-    python datasets/preprocess/filter_deformingthings_by_render_quality.py \
+    python datasets/preprocess/deformingthings/filter_deformingthings_by_render_quality.py \
         --input /data/mseizde/com4d/COM4D/dataset_json/deformingthings.json \
         --output /data/mseizde/com4d/COM4D/dataset_json/deformingthings.json \
         --report /data/mseizde/com4d/COM4D/dataset_json/deformingthings_render_qc_report.json \

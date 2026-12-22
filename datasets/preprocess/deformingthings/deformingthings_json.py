@@ -16,23 +16,23 @@ Build a dataset index JSON of the form:
 }
 
 
-python datasets/preprocess/deformingthings_json.py \
+python datasets/preprocess/deformingthings/deformingthings_json.py \
         --pair /data/animesh/humanoids_scaled_preprocessed:/data/animesh/humanoids_scaled_render \
         --pair /data/animesh/animals_scaled_preprocessed:/data/animesh/animals_scaled_render \
         -o dataset_local/animesh_scaled_local.json --pretty
 
 Usage examples:
-    python datasets/preprocess/deformingthings_json.py \
+    python datasets/preprocess/deformingthings/deformingthings_json.py \
         --pair /data/animated-mesh-part-preprocessed/humanoids:/data/animated-mesh-render/humanoids \
         -o dataset_local
 
     # Multiple input directory pairs:
-    python datasets/preprocess/deformingthings_json.py \
+    python datasets/preprocess/deformingthings/deformingthings_json.py \
         --pair /data/animated-mesh-preprocessed-not-centered/humanoids:/data/animated-mesh-render-not-centered/humanoids \
         --pair /data/animated-mesh-preprocessed-not-centered/animals:/data/animated-mesh-render-not-centered/animals \
         -o dataset_local/animated_mesh_not_centered_local_last.json --pretty
     
-    python datasets/preprocess/deformingthings_json.py \
+    python datasets/preprocess/deformingthings/deformingthings_json.py \
         --pair mini_animated_dataset/animated-mesh-preprocessed-not-centered:mini_animated_dataset/animated-mesh-render-original-no-bg \
         -o dataset_local/mini_animated_mesh_not_centered_original_local.json --pretty
 """

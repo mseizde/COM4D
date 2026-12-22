@@ -24,7 +24,7 @@ The output follows the DeformingThings frame-sequence format:
 }
 
 Example:
-python datasets/preprocess/humoto_json.py \
+python datasets/preprocess/humoto/humoto_json.py \
     --preprocessed-root /mnt/mocap_b/work/com4d/datasets/processed/HUMOTO/points \
     --render-root /mnt/mocap_b/work/com4d/datasets/processed/HUMOTO/render \
     --yaml-root /mnt/mocap_b/work/com4d/datasets/raw/HUMOTO/humoto_0805 \

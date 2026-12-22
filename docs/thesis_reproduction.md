@@ -15,7 +15,7 @@ HUMOTO.
 | Original COM4D training | `src/train_com4d.py`, `sh/train.sh` | `configs/sdemb/`, `src/datasets/`, `src/models/`, `src/pipelines/` |
 | Thesis interaction training | `sh/train_thesis_variant.sh`, `configs/test/mf8_mp8_nt512.yaml` | `src/train_com4d.py`, `src/utils/inference_matrix_training.py`, `src/utils/gradient_interference.py`, `src/utils/training_routes.py` |
 | Synthetic physics data | `sh/preprocess_synthetic_physics.sh` | all four procedural collections plus Kubric/GSO generation, preprocessing, and border filtering under `datasets/synthetic/physics/` |
-| HUMOTO / animation preparation | `datasets/preprocess/humoto_json.py`, `datasets/preprocess/render_humoto_visible_masks.py`, `datasets/preprocess/split_deformingthings_manifest.py` | `datasets/README_preprocess.md`, `datasets/synthetic/physics/README.md` |
+| HUMOTO / animation preparation | `datasets/preprocess/humoto/humoto_json.py`, `datasets/preprocess/humoto/render_humoto_visible_masks.py`, `datasets/preprocess/deformingthings/split_deformingthings_manifest.py` | `datasets/README_preprocess.md`, `datasets/synthetic/physics/README.md` |
 | Video inference | `src/inference_com4d.py`, `sh/infer.sh`, `sh/process_video.sh` | `infer.json`, `scripts/inference/` |
 | Main thesis evaluation | `sh/evaluate_thesis.sh` | shared metrics in `scripts/eval/`, physics tools in `scripts/eval/physics/`, interaction tools in `scripts/eval/human_interaction/`, and renderers in `scripts/eval/visualization/` |
 | Latent precomputation experiment | `datasets/preprocess/precompute_physics_latents.py` | standalone utility for the Appendix D benchmark; the reported main training runs did not use it |
