@@ -97,7 +97,7 @@ fi
 [[ -n "$MODEL_TAG" ]] || { echo "Checkpoint tag cannot be empty" >&2; exit 2; }
 [[ -n "$THREE_D_FRONT_ROOT" ]] || THREE_D_FRONT_ROOT="$THESIS_EVAL_ROOT/3dfront_midi_holdout"
 LOG_DIR="${LOG_DIR:-/tmp/${MODEL_TAG}_full_thesis_eval}"
-RENDER_ENV="${RENDER_ENV:-com4d-render}"
+RENDER_ENV="${RENDER_ENV:-com4d}"
 INFERENCE_ENV="${INFERENCE_ENV:-com4d}"
 IFS=, read -r -a PHYSICAL_GPUS <<< "$EVAL_GPUS"
 (( ${#PHYSICAL_GPUS[@]} > 0 )) || { echo "--gpus cannot be empty" >&2; exit 2; }
@@ -230,7 +230,7 @@ run_behave_human_yaw_trajectory_eval() (
 
 COM4D_ROOT="$REPO"
 ROOT="${BEHAVE_DOMAIN_GAP_ROOT:-$REPO/outputs/evaluation/behave_domain_gap}"
-ENV_NAME="${COM4D_RENDER_ENV:-com4d-render}"
+ENV_NAME="${COM4D_RENDER_ENV:-com4d}"
 PRED_ROOT="$ROOT/rendered/predictions"
 GT_ROOT="$ROOT/ground_truth"
 ALIGN_ROOT="$ROOT/alignment_diagnostics"
@@ -368,7 +368,7 @@ run_deformingthings_saved_fit_metrics() (
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${COM4D_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
-ENV_NAME="${ENV_NAME:-com4d-render}"
+ENV_NAME="${ENV_NAME:-${RENDER_ENV:-com4d}}"
 THESIS_EVAL_ROOT="${THESIS_EVAL_ROOT:-$REPO/outputs/thesis_eval}"
 HUMANOID_PREP="${HUMANOID_PREP:-$THESIS_EVAL_ROOT/deformingthings4d_unseen_humanoids/inference_part_motion}"
 ANIMAL_PREP="${ANIMAL_PREP:-$THESIS_EVAL_ROOT/deformingthings4d_unseen_animals}"
@@ -463,7 +463,7 @@ cd "$REPO"
 {
   echo "Read-only dynamic geometry explosion audit"
   echo "Five models; BEHAVE shared 9, Physics shared 60 (13 General + 47 camera-fit), all available DeformingThings4D sequences"
-  micromamba run -n com4d-render python scripts/eval/physics/audit_dynamic_explosions.py \
+  micromamba run -n "$RENDER_ENV" python scripts/eval/physics/audit_dynamic_explosions.py \
     --output-dir "$OUT_DIR" \
     "$@"
 } 2>&1 | tee "$LOG"
@@ -478,7 +478,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${COM4D_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 MODEL_TAG="${MODEL_TAG:-deform_from_base_lr1e5}"
 CHECKPOINT="${CHECKPOINT:-$REPO/outputs/ckpts/$MODEL_TAG/checkpoints/010000/transformer_ema}"
-ENV_NAME="${RENDER_ENV:-com4d-render}"
+ENV_NAME="${RENDER_ENV:-com4d}"
 INFERENCE_ENV="${INFERENCE_ENV:-com4d}"
 IFS=, read -r -a GPUS <<< "${EVAL_GPUS:-4,5,6,7}"
 CUDA_VISIBLE_GPUS=$(IFS=,; echo "${GPUS[*]}")
@@ -952,7 +952,7 @@ BLENDER="${BLENDER_BIN:-$REPO/tools/blender-3.6.5-linux-x64/blender}"
 BLEND=datasets/synthetic/physics/physics_scene.blend
 RENDERER=datasets/synthetic/physics/render_physics_outputs.py
 PREPARE_GT=scripts/eval/physics/prepare_physics_dynamic_gt_scenes.py
-ENV_NAME="${RENDER_ENV:-com4d-render}"
+ENV_NAME="${RENDER_ENV:-com4d}"
 EXPECTED_FRAMES=48
 
 cd "$REPO"
@@ -1168,12 +1168,15 @@ for sample in "${SAMPLES[@]}"; do
     fit_json="$fit_dir/human_surface_overlay_rotating.transforms.json"
     if ! fit_complete "$fit_json"; then
       echo "Fitting first frame: $sample/$model"
+      overlay_args=()
+      [[ "${PHYSICS_TRANSFORMS_ONLY:-0}" == 1 ]] && overlay_args+=(--transforms-only)
       micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
         --pred-dir "$pred" --gt-dir "$GT" --pred-track all --gt-track all \
         --no-alignment --normalize-from-first-gt-frame --height-axis y --scale-multiplier 1.0 \
         --fit-prediction-component largest --output "$fit_gif" \
         --view-step-degrees 360 --hold-ms 660 --tick-step-m 0.2 \
-        --title-prefix "First usable prediction frame; automatic Y-scale; per-track largest components; global ICP"
+        --title-prefix "First usable prediction frame; automatic Y-scale; per-track largest components; global ICP" \
+        "${overlay_args[@]}"
     fi
     [[ -s "$fit_json" ]] || { echo "Missing fit sidecar: $fit_json" >&2; exit 1; }
 
@@ -1252,7 +1255,7 @@ BLENDER="${BLENDER_BIN:-$REPO/tools/blender-3.6.5-linux-x64/blender}"
 BLEND=datasets/synthetic/physics/physics_scene.blend
 RENDERER=datasets/synthetic/physics/render_physics_outputs.py
 PREPARE_GT=scripts/eval/physics/prepare_physics_dynamic_gt_scenes.py
-ENV_NAME="${RENDER_ENV:-com4d-render}"
+ENV_NAME="${RENDER_ENV:-com4d}"
 EXPECTED_FRAMES=48
 
 cd "$REPO"
@@ -1511,12 +1514,15 @@ for record in "${SAMPLES[@]}"; do
     fit_json="$fit_dir/human_surface_overlay_rotating.transforms.json"
     if ! fit_complete "$fit_json"; then
       echo "Fitting first frame: $sample/$model"
+      overlay_args=()
+      [[ "${PHYSICS_TRANSFORMS_ONLY:-0}" == 1 ]] && overlay_args+=(--transforms-only)
       if ! micromamba run -n "$ENV_NAME" python scripts/eval/visualization/render_rotating_gt_overlay.py \
         --pred-dir "$pred" --gt-dir "$GT" --pred-track all --gt-track all \
         --no-alignment --normalize-from-first-gt-frame --height-axis y --scale-multiplier 1.0 \
         --fit-prediction-component largest --output "$fit_gif" \
         --view-step-degrees 360 --hold-ms 660 --tick-step-m 0.2 \
-        --title-prefix "First usable prediction frame; automatic Y-scale; per-track largest components; global ICP"; then
+        --title-prefix "First usable prediction frame; automatic Y-scale; per-track largest components; global ICP" \
+        "${overlay_args[@]}"; then
         echo "Skipping metrics for $sample/$model: first-frame alignment could not be fitted"
         continue
       fi
@@ -1635,7 +1641,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${COM4D_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
-ENV_NAME="${RENDER_ENV:-com4d-render}"
+ENV_NAME="${RENDER_ENV:-com4d}"
 NFRAMES=48
 if [[ -n "${PHYSICS_CHECKPOINT:-}" ]]; then
   MODELS=("${PHYSICS_MODEL_TAG:-custom_checkpoint}")

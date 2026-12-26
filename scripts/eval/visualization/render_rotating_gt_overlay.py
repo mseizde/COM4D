@@ -356,6 +356,11 @@ def main() -> None:
         help="Render prediction and GT in their native coordinates without applying a fitted transform.",
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--transforms-only",
+        action="store_true",
+        help="Compute and save the alignment sidecar without creating the optional rendered overlay.",
+    )
     parser.add_argument("--frame-index", type=int, default=None, help="Default: first shared frame")
     parser.add_argument(
         "--animate-sequence", action="store_true",
@@ -670,6 +675,14 @@ def main() -> None:
             ) + "\n",
             encoding="utf-8",
         )
+
+    if args.transforms_only:
+        sidecar = args.output.with_suffix(".transforms.json")
+        if sidecar.is_file():
+            print(f"Wrote alignment transforms without rendering: {sidecar}")
+        else:
+            print("No fitted transform sidecar was requested; skipping overlay rendering")
+        return
 
     transform = None if args.no_alignment or args.saved_transforms_json is not None else load_alignment(args.alignment_metadata)
     saved_prediction_transform = None

@@ -1,19 +1,27 @@
+# Core Python dependencies for COM4D training and inference.
+# The CUDA-matched torch stack, torch-cluster, and PyTorch3D are installed
+# separately in sh/env.sh because their wheels/build must match the CUDA/PyTorch ABI.
 scikit-learn
 gpustat
 nvitop
+accelerate
 diffusers
 transformers
 einops
 huggingface_hub
 opencv-python
+Pillow
 trimesh
 omegaconf
+scipy
 scikit-image
 numpy==1.26.4
 peft
 jaxtyping
 typeguard
+tqdm
 matplotlib
+imageio
 imageio-ffmpeg
 pyrender
 deepspeed

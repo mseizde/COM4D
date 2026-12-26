@@ -70,12 +70,13 @@ dataset_4d:
   rotating_ratio: 0.2
   rotating_degree: 10
   temporal_stride_choices: [1, 2, 3, 4]
+
+dataset_physics:
   surface_num_points: 32768
   config:
     - 'dataset_json/physics_train_100_static_norm_32768.json'
   min_num_frames: 4
   max_num_frames: 8
-  max_num_spatial_parts: 6
   training_ratio: 0.9
   # Legacy flattened-part bounds: 4-8 frames x 1-2 filtered balls.
   # Explicit min/max_num_frames control frame sampling.
@@ -89,6 +90,8 @@ dataset_4d:
   rotating_ratio: 0
   rotating_degree: 10
   temporal_stride_choices: [1, 2, 3, 4]
+
+dataset_objaverse:
   surface_num_points: 204800 # 32768
   config: 
     - 'dataset_json/objaverse.json'

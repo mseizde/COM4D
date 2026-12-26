@@ -127,6 +127,38 @@ def _filter_frame_parts(frame: dict, surface_data: dict,
         if include_name_prefixes or exclude_names:
             raise ValueError("Part-name filtering requires a non-empty surface parts list")
         return frame, surface_data
+
+    names = frame.get("object_names")
+    if isinstance(names, (list, tuple)) and len(names) != len(parts):
+        # Some prepared manifests retain sequence-level names for objects whose
+        # per-frame surfaces were omitted (typically static context such as a
+        # floor). If configured name filtering selects exactly the parts present
+        # in the surface file, align the metadata to that compact surface list.
+        indices = _selected_part_indices(
+            frame, include_name_prefixes, exclude_names, expected_parts=None
+        )
+        if len(indices) != len(parts):
+            raise ValueError(
+                "Cannot align filtered object_names with surface parts: "
+                f"selected {len(indices)} of {len(names)} names, but the surface "
+                f"contains {len(parts)} parts ({frame.get('surface_path', '<unknown>')})"
+            )
+        filtered_frame = dict(frame)
+        for field in _PART_ALIGNED_FRAME_FIELDS:
+            values = frame.get(field)
+            if values is None:
+                continue
+            if not isinstance(values, (list, tuple)):
+                raise ValueError(f"{field} must be a list aligned with object_names")
+            if len(values) == len(names):
+                filtered_frame[field] = [values[index] for index in indices]
+            elif len(values) != len(parts):
+                raise ValueError(
+                    f"{field} has {len(values)} entries; expected either {len(names)} "
+                    f"manifest entries or {len(parts)} stored surface parts"
+                )
+        return filtered_frame, surface_data
+
     indices = _selected_part_indices(
         frame, include_name_prefixes, exclude_names, expected_parts=len(parts)
     )
@@ -151,7 +183,10 @@ def _filter_frame_parts(frame: dict, surface_data: dict,
 def _is_spatiotemporal_part_count_error(exc: Exception) -> bool:
     return (
         isinstance(exc, ValueError)
-        and "Physics/spatio-temporal grid expected" in str(exc)
+        and (
+            "Physics/spatio-temporal grid expected" in str(exc)
+            or "Cannot align filtered object_names with surface parts" in str(exc)
+        )
     )
 
 

@@ -18,7 +18,7 @@ Options:
   --sam3d-repo DIR       SAM 3D Objects repository
   --sam3d-env NAME       Micromamba env (default: sam3d-objects)
   --com4d-env NAME       Micromamba env (default: com4d)
-  --render-env NAME      Micromamba env (default: com4d-render)
+  --render-env NAME      Micromamba env for GIF rendering (default: com4d)
   --help                 Show this help
 
 Runs SAM3D internal_raw/seed 42 on first-frame masks, assembles a placed scene,
@@ -40,7 +40,7 @@ BASE="${TRIPOSG_WEIGHTS_DIR:-$REPO/pretrained_weights/TripoSG}"
 SAM3D_REPO="${SAM3D_REPO:-$REPO/../sam-3d-objects}"
 SAM3D_ENV="${SAM3D_ENV:-sam3d-objects}"
 COM4D_ENV="${COM4D_ENV:-com4d}"
-RENDER_ENV="${RENDER_ENV:-com4d-render}"
+RENDER_ENV="${RENDER_ENV:-com4d}"
 declare -a MODELS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -159,7 +159,6 @@ run_checkpoint() {
     --scene_guidance 7 --dynamic_guidance 7 --dynamic_ar_block_size 4 \
     --dynamic_max_memory_frames 8 --image_size 518 --object_only_condition \
     --device cuda --dtype float16 --seed 0 \
-     \
     --base_weights_dir "$BASE" --transformer_dir "$transformer" \
     --output_dir "$OUT_SAMPLE" --tag "$tag" --no-timestamp-output \
     --initial-dynamic-latents "$COND/sam3d_initial_dynamic_latents.npy" \
@@ -181,9 +180,11 @@ run_pending() {
 }
 
 declare -a PIDS=()
+declare -a MODEL_TAGS=()
 model_index=0
 for entry in "${MODELS[@]}"; do
   tag=${entry%%=*}; transformer=${entry#*=}
+  MODEL_TAGS+=("$tag")
   gpu_index=$((model_index % ${#GPUS[@]}))
   run_checkpoint "$tag" "$transformer" "${GPUS[$gpu_index]}" &
   PIDS+=("$!")
@@ -192,10 +193,14 @@ for entry in "${MODELS[@]}"; do
 done
 if ((${#PIDS[@]})); then run_pending || exit 1; fi
 
-echo "Rendering no-room prediction GIFs with the dedicated com4d-render environment"
-PYOPENGL_PLATFORM=egl EGL_PLATFORM=surfaceless micromamba run -n "$RENDER_ENV" python \
+echo "Rendering no-room prediction GIFs in the $RENDER_ENV environment"
+MODEL_LIST=$(IFS=,; echo "${MODEL_TAGS[*]}")
+if ! PYOPENGL_PLATFORM=egl EGL_PLATFORM=surfaceless micromamba run -n "$RENDER_ENV" python \
   scripts/inference/sam3d_init/render_sam3d_first_frame_prediction_gifs.py \
   --prediction-root "$OUT_SAMPLE" \
-  --frames-dir "$SAMPLE_ROOT/frames"
+  --frames-dir "$SAMPLE_ROOT/frames" \
+  --models "$MODEL_LIST"; then
+  echo "[warn] Prediction GIF rendering failed; COM4D inference outputs remain available under $OUT_SAMPLE" >&2
+fi
 
 echo "Completed SAM3D-conditioned COM4D inference: $OUT_SAMPLE"
