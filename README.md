@@ -1,8 +1,10 @@
-# COM4D and thesis extensions
+# Joint Spatiotemporal Training for Compositional 4D Reconstruction
 
-This repository is based on [COM4D](https://github.com/insait-institute/COM4D), a method for compositional 4D reconstruction from monocular video. The original COM4D paper is [“Inferring Compositional 4D Scenes without Ever Seeing One”](https://arxiv.org/abs/2512.05272) by Ahmet Berke Gokmen, Ajad Chhatkuli, Luc Van Gool, and Danda Pani Paudel. The paper and project website are linked here: [paper](https://arxiv.org/abs/2512.05272) · [project website](https://com4d.insait.ai).
+This repository contains the code and reproduction materials for the thesis *Joint Spatiotemporal Training for Compositional 4D Reconstruction*. The thesis PDF is available in the repository: [read the thesis](<docs/Joint Spatiotemporal Training for Compositional 4D Reconstruction (2).pdf>). The implementation, data preparation, training variants, and evaluation workflow are described in the [thesis reproduction guide](docs/thesis_reproduction.md).
 
-This codebase also contains the thesis extensions to COM4D: joint spatiotemporal training on simulated rigid-body interactions and HUMOTO, with Full-Grid Spatiotemporal Training (FGST), Inference-Aligned Blockwise Training (IABT), Diffusion Forcing (DF), and a REPA-inspired auxiliary objective. The thesis reproduction guide describes the implementation, data preparation, training variants, and evaluation workflow: [docs/thesis_reproduction.md](docs/thesis_reproduction.md).
+The thesis extends [COM4D](https://github.com/insait-institute/COM4D), a method for compositional 4D reconstruction from monocular video, with joint spatiotemporal training on simulated rigid-body interactions and HUMOTO. The extensions include Full-Grid Spatiotemporal Training (FGST), Inference-Aligned Blockwise Training (IABT), Diffusion Forcing (DF), and a REPA-inspired auxiliary objective.
+
+The underlying COM4D method is described in [“Inferring Compositional 4D Scenes without Ever Seeing One”](https://arxiv.org/abs/2512.05272) by Ahmet Berke Gokmen, Ajad Chhatkuli, Luc Van Gool, and Danda Pani Paudel. See the [paper](https://arxiv.org/abs/2512.05272) and [COM4D project website](https://com4d.insait.ai) for the original work.
 
 ## Repository workflows
 
@@ -42,7 +44,7 @@ This step requires the external segmentation dependencies and valid SAM2 checkpo
 
 ## Citation
 
-If you use the original COM4D method, please cite its paper:
+If you use the thesis extensions, cite the thesis and this repository. If you use the underlying COM4D method, please also cite its paper:
 
 ```bibtex
 @article{gokmen2025inferring,
@@ -53,7 +55,7 @@ If you use the original COM4D method, please cite its paper:
 }
 ```
 
-The thesis training and evaluation extensions are documented in this repository’s [reproduction guide](docs/thesis_reproduction.md).
+The thesis PDF and reproduction guide are linked at the top of this README. Add a formal thesis citation here when the final institutional record or DOI is available.
 
 ## Acknowledgements
 
