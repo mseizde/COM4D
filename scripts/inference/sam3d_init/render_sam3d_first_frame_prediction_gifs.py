@@ -19,9 +19,9 @@ from src.utils.render_utils import export_renderings, render_sequence_fixed_came
 
 DEFAULT_MODELS = (
     "baseline",
-    "deform_base10k_df_refine10k",
-    "deform_base10k_df_tripo_refine10k",
-    "deform_base10k_matrix_teacher_refine8k",
+    "ST+DF",
+    "ST+DF+RA",
+    "IA",
 )
 
 

@@ -31,7 +31,7 @@ EOF
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${COM4D_REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-MODEL_TAG="${MODEL_TAG:-deform_from_base_lr1e5}"
+MODEL_TAG="${MODEL_TAG:-ST1}"
 CHECKPOINT="${CHECKPOINT:-}"
 THESIS_EVAL_ROOT="${THESIS_EVAL_ROOT:-$REPO/outputs/thesis_eval}"
 THREE_D_FRONT_ROOT="${THREE_D_FRONT_ROOT:-}"
@@ -237,9 +237,9 @@ ALIGN_ROOT="$ROOT/alignment_diagnostics"
 
 MODELS=(
   baseline
-  deform_base10k_df_refine10k
-  deform_base10k_df_tripo_refine10k
-  deform_base10k_matrix_teacher_refine10k
+  ST+DF
+  ST+DF+RA
+  IA
 )
 SAMPLES=(
   Date03_Sub03_chairblack_lift_k0_window00
@@ -323,7 +323,7 @@ run_physics_completion() (
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${COM4D_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
-MODEL_TAG="${MODEL_TAG:-deform_from_base_lr1e5}"
+MODEL_TAG="${MODEL_TAG:-ST1}"
 CHECKPOINT="${CHECKPOINT:-$REPO/outputs/ckpts/$MODEL_TAG/checkpoints/010000/transformer_ema}"
 EVAL_ROOT="${THESIS_EVAL_ROOT:-$REPO/outputs/thesis_eval}"
 MANIFEST="${PHYSICS_COMPLETION_MANIFEST:-${PHYSICS_SAMPLE_MANIFEST:-$REPO/scripts/eval/physics/physics_thesis_eval_samples_full.json}}"
@@ -374,7 +374,7 @@ HUMANOID_PREP="${HUMANOID_PREP:-$THESIS_EVAL_ROOT/deformingthings4d_unseen_human
 ANIMAL_PREP="${ANIMAL_PREP:-$THESIS_EVAL_ROOT/deformingthings4d_unseen_animals}"
 HUMANOID_GT="${HUMANOID_GT:-$REPO/datasets/processed/deformingthings/humanoids_scaled}"
 ANIMAL_GT="${ANIMAL_GT:-$REPO/datasets/processed/deformingthings/animals_scaled}"
-IFS=, read -r -a MODEL_TAGS <<< "${SAVED_FIT_MODEL_TAGS:-baseline,deform_base10k_df_refine10k,deform_base10k_df_tripo_refine10k,deform_base10k_matrix_teacher_refine10k}"
+IFS=, read -r -a MODEL_TAGS <<< "${SAVED_FIT_MODEL_TAGS:-baseline,ST+DF,ST+DF+RA,IA}"
 
 run_set() {
   local prep="$1"
@@ -476,7 +476,7 @@ run_extended_eval() (
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${COM4D_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
-MODEL_TAG="${MODEL_TAG:-deform_from_base_lr1e5}"
+MODEL_TAG="${MODEL_TAG:-ST1}"
 CHECKPOINT="${CHECKPOINT:-$REPO/outputs/ckpts/$MODEL_TAG/checkpoints/010000/transformer_ema}"
 ENV_NAME="${RENDER_ENV:-com4d}"
 INFERENCE_ENV="${INFERENCE_ENV:-com4d}"
@@ -825,7 +825,7 @@ run_physics_targeted() (
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${COM4D_REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
-MODEL_TAG="${MODEL_TAG:-deform_from_base_lr1e5}"
+MODEL_TAG="${MODEL_TAG:-ST1}"
 CHECKPOINT="${CHECKPOINT:-$REPO/outputs/ckpts/$MODEL_TAG/checkpoints/010000/transformer_ema}"
 CUDA_VISIBLE_DEVICES=${PHYSICS_CUDA_VISIBLE_DEVICES:-4,5,6,7}
 GPU_IDS=${PHYSICS_GPU_IDS:-0,1,2,3}
@@ -966,9 +966,9 @@ if [[ -n "${PHYSICS_CHECKPOINT:-}" ]]; then
 else
 models=(
   baseline
-  deform_base10k_df_refine10k
-  deform_base10k_df_tripo_refine10k
-  deform_base10k_matrix_teacher_refine10k
+  ST+DF
+  ST+DF+RA
+  IA
 )
 fi
 
@@ -979,9 +979,9 @@ model_arg() {
   fi
   case "$1" in
     baseline) echo "baseline=$REPO/pretrained_weights/COM4D/transformer_ema" ;;
-    deform_base10k_df_refine10k) echo "deform_base10k_df_refine10k=$REPO/outputs/ckpts/deform_base10k_df_refine10k/checkpoints/010000/transformer_ema" ;;
-    deform_base10k_df_tripo_refine10k) echo "deform_base10k_df_tripo_refine10k=$REPO/outputs/ckpts/deform_base10k_df_tripo_refine10k/checkpoints/010000/transformer_ema" ;;
-    deform_base10k_matrix_teacher_refine10k) echo "deform_base10k_matrix_teacher_refine10k=$REPO/outputs/ckpts/deform_base10k_matrix_teacher_refine10k/checkpoints/010000/transformer_ema" ;;
+    ST+DF) echo "ST+DF=$REPO/outputs/ckpts/ST+DF/checkpoints/010000/transformer_ema" ;;
+    ST+DF+RA) echo "ST+DF+RA=$REPO/outputs/ckpts/ST+DF+RA/checkpoints/010000/transformer_ema" ;;
+    IA) echo "IA=$REPO/outputs/ckpts/IA/checkpoints/010000/transformer_ema" ;;
     *) return 2 ;;
   esac
 }
@@ -1270,9 +1270,9 @@ if [[ -n "${PHYSICS_CHECKPOINT:-}" ]]; then
 else
 models=(
   baseline
-  deform_base10k_df_refine10k
-  deform_base10k_df_tripo_refine10k
-  deform_base10k_matrix_teacher_refine10k
+  ST+DF
+  ST+DF+RA
+  IA
 )
 fi
 
@@ -1283,9 +1283,9 @@ model_arg() {
   fi
   case "$1" in
     baseline) echo "baseline=$REPO/pretrained_weights/COM4D/transformer_ema" ;;
-    deform_base10k_df_refine10k) echo "deform_base10k_df_refine10k=$REPO/outputs/ckpts/deform_base10k_df_refine10k/checkpoints/010000/transformer_ema" ;;
-    deform_base10k_df_tripo_refine10k) echo "deform_base10k_df_tripo_refine10k=$REPO/outputs/ckpts/deform_base10k_df_tripo_refine10k/checkpoints/010000/transformer_ema" ;;
-    deform_base10k_matrix_teacher_refine10k) echo "deform_base10k_matrix_teacher_refine10k=$REPO/outputs/ckpts/deform_base10k_matrix_teacher_refine10k/checkpoints/010000/transformer_ema" ;;
+    ST+DF) echo "ST+DF=$REPO/outputs/ckpts/ST+DF/checkpoints/010000/transformer_ema" ;;
+    ST+DF+RA) echo "ST+DF+RA=$REPO/outputs/ckpts/ST+DF+RA/checkpoints/010000/transformer_ema" ;;
+    IA) echo "IA=$REPO/outputs/ckpts/IA/checkpoints/010000/transformer_ema" ;;
     *) return 2 ;;
   esac
 }
@@ -1646,7 +1646,7 @@ NFRAMES=48
 if [[ -n "${PHYSICS_CHECKPOINT:-}" ]]; then
   MODELS=("${PHYSICS_MODEL_TAG:-custom_checkpoint}")
 else
-  MODELS=(baseline deform_base10k_df_refine10k deform_base10k_df_tripo_refine10k deform_base10k_matrix_teacher_refine10k)
+  MODELS=(baseline ST+DF ST+DF+RA IA)
 fi
 CONTEXT_MODE="${PHYSICS_YAW_CONTEXT_MODE:-auto}"
 case "$CONTEXT_MODE" in auto|standard|static) ;; *) echo "Invalid PHYSICS_YAW_CONTEXT_MODE: $CONTEXT_MODE" >&2; exit 2 ;; esac

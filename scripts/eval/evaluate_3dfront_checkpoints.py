@@ -59,21 +59,21 @@ DEFAULT_BASE = os.environ.get(
     "TRIPOSG_WEIGHTS_DIR", str(REPO_ROOT / "pretrained_weights/TripoSG")
 )
 DEFAULT_CHECKPOINTS = {
-    "com4d_pretrained": os.environ.get(
+    "COM4D": os.environ.get(
         "COM4D_PRETRAINED_CHECKPOINT",
         str(REPO_ROOT / "pretrained_weights/COM4D/transformer_ema"),
     ),
-    "matrix_teacher": os.environ.get(
+    "IA": os.environ.get(
         "COM4D_MATRIX_TEACHER_CHECKPOINT",
-        str(REPO_ROOT / "outputs/ckpts/deform_base10k_matrix_teacher_refine10k/checkpoints/010000/transformer_ema"),
+        str(REPO_ROOT / "outputs/ckpts/IA/checkpoints/010000/transformer_ema"),
     ),
-    "df_tripo": os.environ.get(
+    "ST+DF+RA": os.environ.get(
         "COM4D_DF_TRIPO_CHECKPOINT",
-        str(REPO_ROOT / "outputs/ckpts/deform_base10k_df_tripo_refine10k/checkpoints/010000/transformer_ema"),
+        str(REPO_ROOT / "outputs/ckpts/ST+DF+RA/checkpoints/010000/transformer_ema"),
     ),
-    "df_refine": os.environ.get(
+    "ST+DF": os.environ.get(
         "COM4D_DF_REFINE_CHECKPOINT",
-        str(REPO_ROOT / "outputs/ckpts/deform_base10k_df_refine10k/checkpoints/010000/transformer_ema"),
+        str(REPO_ROOT / "outputs/ckpts/ST+DF/checkpoints/010000/transformer_ema"),
     ),
 }
 

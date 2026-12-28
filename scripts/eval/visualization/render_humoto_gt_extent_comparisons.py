@@ -54,17 +54,11 @@ PART_PALETTE = (
     (236, 110, 102, 255),
     (238, 182, 212, 255),
 )
-MODEL_NAMES = {
-    "deform_base10k_matrix_teacher_refine10k": (
-        "deform_base10k_matrix_teacher_refine8k",
-        "deform_base10k_matrix_teacher_refine10k",
-    ),
-}
 DEFAULT_MODELS = (
     "baseline",
-    "deform_base10k_df_refine10k",
-    "deform_base10k_df_tripo_refine10k",
-    "deform_base10k_matrix_teacher_refine10k",
+    "ST+DF",
+    "ST+DF+RA",
+    "IA",
 )
 
 
@@ -116,12 +110,8 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def model_dir_name(pretty_name: str, root: Path) -> str:
-    override = MODEL_NAMES.get(pretty_name)
-    if override is None:
-        return pretty_name
-    # A native root uses the 10k checkpoint; SAM3D outputs use the 8k tag.
-    return override[1] if "predictions_sam3d" not in str(root) else override[0]
+def model_dir_name(pretty_name: str) -> str:
+    return pretty_name
 
 
 def load_scene(path: Path) -> trimesh.Scene:
@@ -363,7 +353,7 @@ def main() -> None:
     selected: list[tuple[Path, str, set[int]]] = []
     for root in roots:
         for pretty_name in models:
-            model = root / model_dir_name(pretty_name, root)
+            model = root / model_dir_name(pretty_name)
             indices = available_indices(
                 model / "dynamic", r"dynamic_scene_frame_(\d+)\.glb"
             )
@@ -377,7 +367,7 @@ def main() -> None:
     if args.list_frames:
         print(f"GT: {summarize_indices(gt_indices)}")
         for root, pretty_name, indices in selected:
-            model_name = model_dir_name(pretty_name, root)
+            model_name = model_dir_name(pretty_name)
             state = summarize_indices(indices) if indices else "no dynamic scene frames; skipped"
             print(f"{root.name}/{model_name}: {state}")
         print(f"Common available frame indices: {summarize_indices(common_indices)}")
@@ -397,7 +387,7 @@ def main() -> None:
     del gt_anchor
     jobs: list[tuple[Path, Path, Path, Path, np.ndarray, str]] = []
     for root, pretty_name, _ in render_selected:
-        model = root / model_dir_name(pretty_name, root)
+        model = root / model_dir_name(pretty_name)
         pred_path = model / "dynamic" / f"dynamic_scene_frame_{args.frame:03d}.glb"
         pred_center = np.zeros(3, dtype=np.float64)
         source_name = "sam3d_assisted" if "predictions_sam3d" in str(root) else "native"
@@ -416,7 +406,7 @@ def main() -> None:
     for root, pretty_name, indices in selected:
         if not indices:
             print(
-                f"Skipping {root.name}/{model_dir_name(pretty_name, root)}: "
+                f"Skipping {root.name}/{model_dir_name(pretty_name)}: "
                 "no dynamic scene frames.",
                 flush=True,
             )

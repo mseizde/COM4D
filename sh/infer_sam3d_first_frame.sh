@@ -63,9 +63,9 @@ done
 if ((${#MODELS[@]} == 0)); then
   MODELS=(
     "baseline=$REPO/pretrained_weights/COM4D/transformer_ema"
-    "deform_base10k_df_refine10k=$REPO/outputs/ckpts/deform_base10k_df_refine10k/checkpoints/010000/transformer_ema"
-    "deform_base10k_df_tripo_refine10k=$REPO/outputs/ckpts/deform_base10k_df_tripo_refine10k/checkpoints/010000/transformer_ema"
-    "deform_base10k_matrix_teacher_refine10k=$REPO/outputs/ckpts/deform_base10k_matrix_teacher_refine10k/checkpoints/010000/transformer_ema"
+    "ST+DF=$REPO/outputs/ckpts/ST+DF/checkpoints/010000/transformer_ema"
+    "ST+DF+RA=$REPO/outputs/ckpts/ST+DF+RA/checkpoints/010000/transformer_ema"
+    "IA=$REPO/outputs/ckpts/IA/checkpoints/010000/transformer_ema"
   )
 fi
 IFS=, read -r -a GPUS <<< "$GPU_LIST"

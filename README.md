@@ -1,6 +1,6 @@
 # Joint Spatiotemporal Training for Compositional 4D Reconstruction
 
-This repository contains the code and reproduction materials for the thesis *Joint Spatiotemporal Training for Compositional 4D Reconstruction*. The thesis PDF is available in the repository: [read the thesis](<docs/JST4D Thesis.pdf>). Also, the thesis presentation slides can be found in: [the thesis presentation](<docs/JST4D Presentation.pdf>). The implementation, data preparation, training variants, and evaluation workflow are described in the [thesis reproduction guide](docs/thesis_reproduction.md).
+This repository contains the code and reproduction materials for the thesis *Joint Spatiotemporal Training for Compositional 4D Reconstruction*. Read the [thesis PDF](<docs/JST4D Thesis.pdf>) or view the [thesis defense presentation](<docs/JST4D Presentation.pdf>). The implementation, data preparation, training variants, and evaluation workflow are described in the [thesis reproduction guide](docs/thesis_reproduction.md).
 
 The thesis extends [COM4D](https://github.com/insait-institute/COM4D), a method for compositional 4D reconstruction from monocular video, with joint spatiotemporal training on simulated rigid-body interactions and HUMOTO. The extensions include Full-Grid Spatiotemporal Training (FGST), Inference-Aligned Blockwise Training (IABT), Diffusion Forcing (DF), and a REPA-inspired auxiliary objective.
 
@@ -20,7 +20,29 @@ The underlying COM4D method is described in [“Inferring Compositional 4D Scene
 
 ## Setup and data
 
-The environment setup script is `sh/env.sh`. It targets the project’s CUDA/PyTorch stack and may require adjustment for your system. Datasets, pretrained weights, generated predictions, and machine-specific manifests are not included in this repository. Prepare the required data and checkpoint paths before training or evaluation; the scripts do not download all of these inputs automatically.
+The environment setup script is `sh/env.sh`. It targets the project’s CUDA/PyTorch stack and may require adjustment for your system. Datasets, generated predictions, and machine-specific manifests are not included in this repository. Prepare the required data and checkpoint paths before training or evaluation; the scripts do not download these inputs automatically.
+
+### Download pretrained weights
+
+The Hugging Face CLI is installed with the project environment. From the repository root, download the TripoSG backbone and the original COM4D transformer weights:
+
+```bash
+hf download VAST-AI/TripoSG --local-dir pretrained_weights/TripoSG
+hf download INSAIT-Institute/COM4D --local-dir pretrained_weights/COM4D
+```
+
+Follow the model repositories’ access and license terms. These commands download model weights only; they do not fetch the training datasets.
+
+### Launch or continue training
+
+For the original COM4D schedule, `sh/train.sh` takes a configuration index (`0`–`4`); index `0` selects `sdemb/mf8_mp8_nt512`. Start it from the downloaded COM4D transformer weights with:
+
+```bash
+PRETRAINED_MODEL_PATH=pretrained_weights/COM4D/transformer_ema \
+  bash sh/train.sh 0
+```
+
+Set `OUT_DIR`, `CUDA_VISIBLE_DEVICES`, `MAX_GPUS`, `BATCH_SIZE_PER_GPU`, and `GRADIENT_ACCUMULATION_STEPS` in the environment to adapt the run to your machine. `PRETRAINED_MODEL_PATH` and `PRETRAINED_MODEL_CKPT` select the transformer weights used to initialize training; they do not restore optimizer or scheduler state. For the thesis variants, use `sh/train_thesis_variant.sh` as shown in the [reproduction guide](docs/thesis_reproduction.md); it writes runs under `outputs/ckpts/ST1`, `outputs/ckpts/ST+DF`, `outputs/ckpts/ST+DF+RA`, and `outputs/ckpts/IA` by default. `TAG` can override a run folder name.
 
 For dataset preparation, start with [datasets/README_preprocess.md](datasets/README_preprocess.md). For synthetic physics inputs and generated files, see [datasets/synthetic/physics/README.md](datasets/synthetic/physics/README.md). Training and evaluation details specific to the thesis are in the [thesis reproduction guide](docs/thesis_reproduction.md).
 
@@ -44,7 +66,20 @@ This step requires the external segmentation dependencies and valid SAM2 checkpo
 
 ## Citation
 
-If you use the thesis extensions, cite the thesis and this repository. If you use the underlying COM4D method, please also cite its paper:
+If you use the thesis extensions, cite the thesis and this repository:
+
+```bibtex
+@mastersthesis{seizdefilippi2026jst4d,
+  title  = {Joint Spatiotemporal Training for Compositional 4D Reconstruction},
+  author = {Maximillian Seiz de Filippi},
+  school = {ETH Zurich},
+  type   = {Master's thesis},
+  year   = {2026},
+  month  = nov
+}
+```
+
+If you use the underlying COM4D method, please also cite its paper:
 
 ```bibtex
 @article{gokmen2025inferring,
@@ -55,7 +90,7 @@ If you use the thesis extensions, cite the thesis and this repository. If you us
 }
 ```
 
-The thesis PDF and reproduction guide are linked at the top of this README. Add a formal thesis citation here when the final institutional record or DOI is available.
+The thesis presentation is linked near the top of this README.
 
 ## Acknowledgements
 

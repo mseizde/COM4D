@@ -18,10 +18,10 @@ import trimesh
 
 MODELS = {
     "COM4D": ("baseline",),
-    "ST1": ("deform_from_base_lr1e5", "deform_from_base_lr1e5_10k"),
-    "ST+DF": ("deform_base10k_df_refine10k",),
-    "ST+DF+RA": ("deform_base10k_df_tripo_refine10k",),
-    "IA": ("deform_base10k_matrix_teacher_refine10k",),
+    "ST1": ("ST1",),
+    "ST+DF": ("ST+DF",),
+    "ST+DF+RA": ("ST+DF+RA",),
+    "IA": ("IA",),
 }
 FRAME_RE = re.compile(r"frame_(\d+)\.glb$")
 BEHAVE_SHARED_SAMPLES = (

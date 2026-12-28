@@ -3,7 +3,7 @@
 This repository extends the upstream [COM4D](https://github.com/insait-institute/COM4D)
 implementation. The original system learns spatial composition from static
 multi-object scenes and temporal dynamics from single-object sequences. The
-thesis adds joint supervision on interacting objects, evaluates FGST and IABT,
+thesis adds joint supervision on interacting objects, evaluates ST1 and IA,
 and studies Diffusion Forcing (DF) and a REPA-inspired auxiliary loss. It also
 adds preprocessing and evaluation for simulated rigid-body interactions and
 HUMOTO.
@@ -48,11 +48,8 @@ or configured for the data available to you.
 selects a config and launches it through Accelerate. The thesis launcher
 `sh/train_thesis_variant.sh` captures the shared interaction-data mixture and
 the four thesis configurations. Each run requires an explicit starting
-transformer EMA checkpoint. Friendly names map to the thesis run tags:
-`ST1` → `deform_from_base_lr1e5`, `ST+DF` →
-`deform_base10k_df_refine10k`, `ST+DF+RA` →
-`deform_base10k_df_tripo_refine10k`, and `IA` →
-`deform_base10k_matrix_teacher_refine10k`. For example, run ST1 from the
+transformer EMA checkpoint. Runs use the thesis variant names directly:
+`ST1`, `ST+DF`, `ST+DF+RA`, and `IA`. For example, run ST1 from the
 pretrained COM4D weights with:
 
 ```bash
@@ -64,7 +61,7 @@ Start a second-stage run from the stage-1 checkpoint with:
 
 ```bash
 bash sh/train_thesis_variant.sh 'ST+DF' \
-  --checkpoint outputs/ckpts/deform_from_base_lr1e5/checkpoints/010000/transformer_ema
+  --checkpoint outputs/ckpts/ST1/checkpoints/010000/transformer_ema
 ```
 
 Use `ST+DF+RA` for the REPA-inspired variant or `IA` for inference-aligned
@@ -82,8 +79,8 @@ datasets with `DEFORMINGTHINGS_MANIFEST`, `THREE_D_FRONT_MANIFEST`, and
 For details on geometry-bank packing, partial batches, accumulation, and DF
 target accounting, see the optional [training implementation note](packing_and_df.md).
 
-For the reported experiments, FGST stage 1 was trained for 10,000 steps. The
-ST+DF, ST+DF+RA, and IABT runs each started from that stage-1 checkpoint and
+For the reported experiments, ST1 was trained for 10,000 steps. The
+ST+DF, ST+DF+RA, and IA runs each started from that stage-1 checkpoint and
 trained for a further 10,000 steps. These are the launcher defaults; override
 `TRAIN_STEPS` for shorter runs and use distinct `TAG` values. Keep the original
 static 3D and single-object 4D objectives in the training mixture when
@@ -146,8 +143,8 @@ bash sh/infer_sam3d_first_frame.sh SAMPLE \
   --input-root /path/to/humoto/inference_part_motion \
   --output-root /path/to/predictions_sam3d_first_frame \
   --sam3d-root /path/to/sam3d_first_frame \
-  --checkpoint ia=/path/to/ia/transformer_ema \
-  --checkpoint st_df=/path/to/st_df/transformer_ema \
+  --checkpoint IA=/path/to/IA/transformer_ema \
+  --checkpoint 'ST+DF'=/path/to/ST+DF/transformer_ema \
   --gpus 0,1
 ```
 

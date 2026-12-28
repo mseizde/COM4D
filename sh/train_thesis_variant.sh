@@ -6,7 +6,6 @@ cd "$REPO"
 
 usage() {
   echo "Usage: $0 {ST1|ST+DF|ST+DF+RA|IA} --checkpoint PATH [extra train overrides...]" >&2
-  echo "Legacy aliases: fgst, fgst_df, fgst_df_repa, iabt." >&2
   echo "The checkpoint is the starting transformer EMA directory for this run." >&2
 }
 
@@ -15,10 +14,10 @@ if [[ -z "$variant" ]]; then usage; exit 2; fi
 shift
 
 case "$variant" in
-  ST1|st1|fgst) variant=st1 ;;
-  'ST+DF'|'st+df'|fgst_df) variant=st_df ;;
-  'ST+DF+RA'|'st+df+ra'|fgst_df_repa) variant=st_df_ra ;;
-  IA|ia|iabt) variant=ia ;;
+  ST1|st1) variant=st1 ;;
+  'ST+DF'|'st+df') variant=st_df ;;
+  'ST+DF+RA'|'st+df+ra') variant=st_df_ra ;;
+  IA|ia) variant=ia ;;
   *) usage; exit 2 ;;
 esac
 
@@ -54,10 +53,10 @@ export NUM_WORKERS="${NUM_WORKERS:-0}"
 export WANDB_START_METHOD="${WANDB_START_METHOD:-thread}"
 export TRAIN_STEPS
 case "$variant" in
-  st1) default_tag=deform_from_base_lr1e5 ;;
-  st_df) default_tag=deform_base10k_df_refine10k ;;
-  st_df_ra) default_tag=deform_base10k_df_tripo_refine10k ;;
-  ia) default_tag=deform_base10k_matrix_teacher_refine10k ;;
+  st1) default_tag=ST1 ;;
+  st_df) default_tag='ST+DF' ;;
+  st_df_ra) default_tag='ST+DF+RA' ;;
+  ia) default_tag=IA ;;
 esac
 export TAG="${TAG:-$default_tag}"
 
