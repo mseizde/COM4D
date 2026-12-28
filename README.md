@@ -1,6 +1,6 @@
 # Joint Spatiotemporal Training for Compositional 4D Reconstruction
 
-This repository contains the code and reproduction materials for the thesis *Joint Spatiotemporal Training for Compositional 4D Reconstruction*. The thesis PDF is available in the repository: [read the thesis](<docs/Joint Spatiotemporal Training for Compositional 4D Reconstruction (2).pdf>). The implementation, data preparation, training variants, and evaluation workflow are described in the [thesis reproduction guide](docs/thesis_reproduction.md).
+This repository contains the code and reproduction materials for the thesis *Joint Spatiotemporal Training for Compositional 4D Reconstruction*. The thesis PDF is available in the repository: [read the thesis](<docs/JST4D Thesis.pdf>). Also, the thesis presentation slides can be found in: [the thesis presentation](<docs/JST4D Presentation.pdf>). The implementation, data preparation, training variants, and evaluation workflow are described in the [thesis reproduction guide](docs/thesis_reproduction.md).
 
 The thesis extends [COM4D](https://github.com/insait-institute/COM4D), a method for compositional 4D reconstruction from monocular video, with joint spatiotemporal training on simulated rigid-body interactions and HUMOTO. The extensions include Full-Grid Spatiotemporal Training (FGST), Inference-Aligned Blockwise Training (IABT), Diffusion Forcing (DF), and a REPA-inspired auxiliary objective.
 
