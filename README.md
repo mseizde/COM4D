@@ -22,7 +22,7 @@ The underlying COM4D method is described in [“Inferring Compositional 4D Scene
 
 The environment setup script is `sh/env.sh`. It targets the project’s CUDA/PyTorch stack and may require adjustment for your system. Datasets, generated predictions, and machine-specific manifests are not included in this repository. Prepare the required data and checkpoint paths before training or evaluation; the scripts do not download these inputs automatically.
 
-### Download pretrained weights
+### Download model weights and thesis checkpoints
 
 The Hugging Face CLI is installed with the project environment. From the repository root, download the TripoSG backbone and the original COM4D transformer weights:
 
@@ -31,7 +31,14 @@ hf download VAST-AI/TripoSG --local-dir pretrained_weights/TripoSG
 hf download INSAIT-Institute/COM4D --local-dir pretrained_weights/COM4D
 ```
 
-Follow the model repositories’ access and license terms. These commands download model weights only; they do not fetch the training datasets.
+The two main evaluated thesis checkpoints, [IA](https://huggingface.co/mseizde/jst4d-thesis-checkpoints/tree/main/IA) and [ST+DF](https://huggingface.co/mseizde/jst4d-thesis-checkpoints/tree/main/ST%2BDF), are available in the [JST4D checkpoint repository](https://huggingface.co/mseizde/jst4d-thesis-checkpoints). Download them with:
+
+```bash
+hf download mseizde/jst4d-thesis-checkpoints \
+  --local-dir pretrained_weights/JST4D
+```
+
+This creates `pretrained_weights/JST4D/IA/transformer_ema` and `pretrained_weights/JST4D/ST+DF/transformer_ema`. Use those directories as the `--checkpoint` source for thesis training or as `--transformer_dir` for inference. Hugging Face authentication is required if the checkpoint repository is private. These commands download model weights only; they do not fetch the training datasets. Follow each model repository’s access and license terms.
 
 ### Launch or continue training
 
